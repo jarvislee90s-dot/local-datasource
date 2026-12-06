@@ -88,7 +88,7 @@ def test_filter_by_date_empty_no_columns():
 
 def test_guard_minute_depth_ok_when_start_within_coverage():
     df = pd.DataFrame({"datetime": ["2026-08-25 09:31:00", "2026-08-27 15:00:00"]})
-    guard_minute_depth(df, "2026-08-25", source="腾讯")  # 不抛即通过
+    guard_minute_depth(df, "2026-08-25", source="新浪")  # 不抛即通过
 
 
 def test_guard_minute_depth_raises_with_guidance_when_beyond():
@@ -118,14 +118,14 @@ def test_to_compact_date():
 
 
 def test_fetch_tencent_minute_renames_and_filters(monkeypatch, tmp_path):
-    """腾讯分钟通用路径:day 列归一为 datetime,按区间过滤。"""
+    """新浪分钟通用路径:day 列归一为 datetime,按区间过滤。"""
     from local_datasource.providers import common
 
     fake = pd.DataFrame({
         "day": ["2026-08-25 09:31:00", "2026-08-26 09:31:00"],
         "open": [1.0, 1.1], "close": [1.0, 1.1],
     })
-    monkeypatch.setattr(common.ak, "stock_zh_a_minute", lambda symbol, period, adjust: fake.copy())
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     out = fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-26", end_date="2026-08-26")
     assert len(out) == 1
     assert "datetime" in out.columns
@@ -138,6 +138,6 @@ def test_fetch_tencent_minute_empty_after_filter_raises(monkeypatch):
         "day": ["2026-08-25 09:31:00"],
         "open": [1.0], "close": [1.0],
     })
-    monkeypatch.setattr(common.ak, "stock_zh_a_minute", lambda symbol, period, adjust: fake.copy())
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     with pytest.raises(ValueError, match="No minute data"):
         fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-26", end_date="2026-08-26")

@@ -105,7 +105,7 @@ def test_query_stock_min_happy(monkeypatch, tmp_path):
         "day": ["2026-08-26 09:31:00", "2026-08-27 09:31:00"],
         "open": [1500.0, 1510.0], "close": [1505.0, 1515.0],
     })
-    monkeypatch.setattr(common.ak, "stock_zh_a_minute", lambda symbol, period, adjust: fake.copy())
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     file_path, summary = query_stock("600519", market="a",
                                      start_date="2026-08-27", end_date="2026-08-27",
                                      file_path=str(tmp_path / "min.csv"), period="min")
@@ -117,7 +117,7 @@ def test_query_stock_min_guard_raises(monkeypatch, tmp_path):
     from local_datasource.providers.stock import query_stock
 
     fake = pd.DataFrame({"day": ["2026-08-26 09:31:00"], "open": [1.0], "close": [1.0]})
-    monkeypatch.setattr(common.ak, "stock_zh_a_minute", lambda symbol, period, adjust: fake.copy())
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     with pytest.raises(ValueError, match="补数"):
         query_stock("600519", market="a", start_date="2026-08-01", end_date="2026-08-27",
                     file_path=str(tmp_path / "min.csv"), period="min")

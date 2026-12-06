@@ -1,16 +1,16 @@
 ---
 name: local-datasource
 description: |
-  当用户需要查询 A股/港股/美股行情、美股/ETF/全球资产价格、世界银行宏观经济指标、arXiv 学术论文、中国境内债券（国债收益率/信用债发行/交易所行情）、可转债（一览/条款/历史K线/发行人财务）、国内期货、指数、A股ETF、期权（月份/清单/日线）、个股分钟、全球利率与波动率（美债收益率/美联储利率/美元指数/VIX）、汇率（中间价/中行牌价/离岸/交叉盘）、商品现货（上金所贵金属/生意社大宗含基差）、交易规则参数（印花税/涨跌幅/保证金比例/T+1 等按 as_of 生效区间取当日生效值），或把多份行情 CSV 按日期对齐合并，或把股票/债券的名称/简称/全称/发行人归一化为代码，并且希望数据从本地直接获取、不经过第三方云中转、不消耗外部平台额度时，必须优先使用本 skill。
-  即使未明确提到 local-datasource 或 MCP，只要对话中出现「查股价」、「金价走势」、「GDP 数据」、「arXiv 论文」、「国债收益率」、「可转债条款」、「IM主连走势」、「中证1000点位」、「510300分钟线」、「IO期权合约」、「茅台的股票代码」、「成都东方广益的债」、「美债收益率」、「美联储利率」、「美元指数」、「VIX」、「汇率中间价」、「黄金现货」、「基差」、「对齐合并多份行情CSV」、「印花税」、「涨跌幅」、「保证金比例」、「T+1」、「交易规则参数」等需求，都应先尝试通过本 skill 完成。
+  当用户需要查询 A股/港股/美股行情、美股/ETF/全球资产价格（含分钟线与盘前盘后）、美股期权链（到期日/calls/puts）、世界银行宏观经济指标、arXiv 学术论文、中国境内债券（国债收益率/信用债发行/交易所行情）、可转债（一览/条款/历史K线/发行人财务）、国内期货、指数、A股ETF、期权（月份/清单/日线）、个股分钟、全球利率与波动率（美债收益率/美联储利率/美元指数/VIX）、汇率（中间价/中行牌价/离岸/交叉盘）、商品现货（上金所贵金属/生意社大宗含基差）、交易规则参数（印花税/涨跌幅/保证金比例/T+1 等按 as_of 生效区间取当日生效值），或把多份行情 CSV 按日期对齐合并，或把股票/债券的名称/简称/全称/发行人归一化为代码，并且希望数据从本地直接获取、不经过第三方云中转、不消耗外部平台额度时，必须优先使用本 skill。
+  即使未明确提到 local-datasource 或 MCP，只要对话中出现「查股价」、「金价走势」、「GDP 数据」、「arXiv 论文」、「国债收益率」、「可转债条款」、「IM主连走势」、「中证1000点位」、「510300分钟线」、「IO期权合约」、「美股期权链」、「AAPL 隐含波动率」、「茅台的股票代码」、「成都东方广益的债」、「美债收益率」、「美联储利率」、「美元指数」、「VIX」、「汇率中间价」、「黄金现货」、「基差」、「对齐合并多份行情CSV」、「印花税」、「涨跌幅」、「保证金比例」、「T+1」、「交易规则参数」等需求，都应先尝试通过本 skill 完成。
 compatibility: |
-  需要本地安装 local-datasource 包（pip install -e .）并保证 `local-datasource` 命令可用。
-  依赖 Python 3.10+、akshare、wbgapi、arxiv、mcp、requests。绘图类任务还需 matplotlib。
+  需要本地安装 local-datasource 包（`uv sync --locked` 或 `pip install -e .`）并保证 `local-datasource` 命令可用。
+  依赖 Python 3.11.5+、akshare、yfinance、wbgapi、arxiv、mcp、pandas、pyyaml、requests。绘图类任务还需 matplotlib。
 ---
 
 # Local Datasource — Agent 操作手册
 
-本 skill 通过本地 MCP server 提供 16 个数据查询 tool。Agent 的核心职责是：
+本 skill 通过本地 MCP server 提供 17 个数据查询 tool。Agent 的核心职责是：
 **理解用户意图 → 选择合适工具 → 构造参数 → 解释返回结果**。
 数据的实际获取与 CSV 落盘由 MCP server 完成。项目介绍、架构、安装、配置、调用示例见 `README.md`。
 
@@ -22,6 +22,7 @@ compatibility: |
 - 用户给了**公司名称/发行人名称**（非代码），要查对应股票或债券。
 - 用户要求「本地调用」、「免费 API」、「不登录」。
 - 用户要查期货、指数、ETF、期权的行情/合约清单,或个股/指数/ETF 分钟线。
+- 用户要查美股分钟线/盘前盘后或外盘期货/指数行情，或美股期权链。
 
 不触发：分析本地已有文件（CSV/Excel/PDF）；明确要求付费 API（Wind/Bloomberg）且未授权本地替代。
 
@@ -30,7 +31,7 @@ compatibility: |
 | 用户需求 | 选用工具 | 说明 |
 |---|---|---|
 | A 股 / 港股 / 美股 行情 | `query_stock` | 日线（A/HK/US）+ A股分钟；支持前/后复权 |
-| 美股 / ETF / 海外指数 快速查 | `query_yfinance` | 默认 akshare；可回退 yfinance |
+| 美股 / ETF / 海外指数 快速查 | `query_yfinance` | 默认 akshare；分钟线/盘前盘后/外盘（后缀 `=F`/`=X`、前缀 `^`）自动走 yfinance |
 | 世界银行宏观指标 | `query_worldbank` | 指标代码 + 国家代码 |
 | arXiv 论文 | `query_arxiv` | 关键词、排序、max_results |
 | 国债收益率曲线 / 信用债发行信息 / 交易所行情 | `query_bond` | kind 分流；issue_info 支持 bond_code 或 bond_issue |
@@ -41,6 +42,7 @@ compatibility: |
 | 国内指数（沪深/中证系列，日线/分钟） | `query_index` | 000/399 走新浪；930xxx 走中证官网（慢约 10 秒，无分钟） |
 | A股场内 ETF（日线/分钟） | `query_etf` | 日线自约 2012 年，无复权；分钟约 8 交易日 |
 | 期权（ETF/股指期权：月份/清单/日线） | `query_options` | 先 months/contracts 找代码再 hist 查日线；仅日线 |
+| 美股期权链（到期日/calls/puts） | `query_us_options` | 先 expiries 得到期日，再 chain 查期权链 |
 | 全球利率与波动率（美债收益率/美联储 EFFR/美元指数/VIX） | `query_global_rates` | kind 分流；us_treasury 选 tenure，短端仅近 1000 交易日 |
 | 汇率（中间价/中行牌价/离岸 USDCNH/交叉盘） | `query_fx` | kind 分流；mid 单位 100 外币；bochina 起止日期必填且较慢 |
 | 商品现货（上金所贵金属/生意社大宗含基差） | `query_spot` | kind 分流；sge 品种必填；sy 起止必填且单次最长 1 年 |
@@ -71,7 +73,8 @@ compatibility: |
 - 股票全称反查靠新浪 suggest API（从关联字段提取 sh/sz+6 位代码）；城投/非上市发行人无上市股票，返回空候选（正常），应提示用户。
 - 标债按发行人查只返回**最新一只**（按发行日期），非全部列表；需全部时让用户明确要求。
 - 银行间债（.IB）/交易所信用债的发行人若为城投/非上市，`issuer_finance` 返回引导性提示（免费层无财务）。
-- 分钟数据深度受免费源限制（期货约 4 交易日、腾讯系约 8 交易日），请求超出覆盖会**报错并提示补数**（从 Wind/终端导出 Excel），不要把残缺数据当完整历史用；中证官网源慢约 10 秒且无分钟；ETF 日线无复权；期权仅日线。期货主连日线是全历史（自品种上市日或 2005-01-04 取较早，共 83 个主连品种；IF0 特例仅自 2017-01-17 起），可放心拉长区间。
+- 分钟数据深度受免费源限制（期货约 4 交易日、腾讯系约 8 交易日、Yahoo 1m 约 7 天 / 5-15-30m 约 60 天 / 60m 约 730 天），请求超出覆盖会**报错并提示补数**（从 Wind/终端导出 Excel），不要把残缺数据当完整历史用；中证官网源慢约 10 秒且无分钟；ETF 日线无复权；境内期权仅日线。期货主连日线是全历史（自品种上市日或 2005-01-04 取较早，共 83 个主连品种；IF0 特例仅自 2017-01-17 起），可放心拉长区间。
+- 美股期权链走 yfinance（免 key）：`query_us_options` 先用 `kind=expiries` 拿到期日，再 `kind=chain` 查 calls/puts；无期权/无数据的标的会明确报错。
 
 ## 三、各工具要点
 
@@ -102,10 +105,15 @@ compatibility: |
 - **可选**：`start_date`/`end_date`（hist）、`trade_date`（contracts/CFFEX）
 - **注意**：**仅日线**。先用 months/contracts 找合约代码，再 hist 查走势。合约代码宽容格式（`IO2706-P-5600` = `io2706p5600`）。
 
+### `query_us_options` — 美股期权
+- **必填**：`symbol`（标的如 `AAPL`/`SPY`）、`kind`（`expiries` 到期日清单 / `chain` 期权链）、`file_path`
+- **可选**：`expiry`（`YYYY-MM-DD`，chain 必填）、`option_type`（`all` 默认 / `call` / `put`）
+- **注意**：走 yfinance 免 key。先 `kind=expiries` 拿到期日，再 `kind=chain` 查单到期日 calls/puts（含行权价/买卖价/隐含波动率/成交量/持仓量）；无期权或空链明确报错。
+
 ### `query_yfinance` — 美股/全球资产
-- **必填**：`ticker`（`AAPL`/`SPY`/`GLD`）、`file_path`
-- **可选**：`period`（`1d`/`1mo`/`1y`/`max` 等）、`start_date`/`end_date`（与 period 二选一）、`use_yfinance`（默认 false 用 akshare）
-- **注意**：默认 akshare（免 key 更稳）；akshare 拿不到或用户要求时才 `use_yfinance=true`。
+- **必填**：`ticker`（`AAPL`/`SPY`/`GLD`，外盘期货 `GC=F`、外汇 `EURUSD=X`、指数 `^GSPC`）、`file_path`
+- **可选**：`period`（`1d`/`1mo`/`1y`/`max` 等）、`start_date`/`end_date`（与 period 二选一）、`use_yfinance`（默认 false 用 akshare）、`interval`（`1m/5m/15m/30m/60m/1h/1d`，默认 1d）、`prepost`（盘前盘后，默认 false）
+- **注意**：默认 akshare（免 key 更稳）；`interval != 1d`、`prepost=true` 或 ticker 以 `=F`/`=X` 结尾、以 `^` 开头时自动走 yfinance，无需显式 `use_yfinance`。分钟线免费深度有限（1m 约 7 天、5/15/30m 约 60 天、60m 约 730 天），超出覆盖报错并给补数指引；仅支持单个 ticker（不接受空白/逗号分隔多标的）。日期参数需成对提供且 start_date ≤ end_date。
 
 ### `query_worldbank` — 世界银行宏观指标
 - **必填**：`indicator`（如 `NY.GDP.MKTP.CD`）、`country`（`CHN`/`CHN,USA`/`all`）、`start_year`、`end_year`、`file_path`
@@ -124,7 +132,7 @@ compatibility: |
 ### `query_convertible_bond` — 可转债
 - **必填**：`kind`（`overview`/`terms`/`history`/`issuer_finance`）、`file_path`
 - **可选**：`symbol`（history 必填，如 `sz128039`，支持纯数字补前缀）、`start_date`/`end_date`（history 必填）、`period`（`daily`/`min`，默认 daily）、`bond_code`/`stock_code`（issuer_finance 二选一）、`report_type`（`资产负债表`/`利润表`/`现金流量表`，默认资产负债表）、`keyword`（overview 可选，字面过滤非正则）
-- **注意**：`terms` 合并集思录强赎与剩余期限。城投/非上市发行人 `issuer_finance` 返回引导性提示而非报错。
+- **注意**：`terms` 返回集思录可转债强赎条款表（含强赎状态/到期日/最后交易日），不含回售/下修/剩余期限字段。城投/非上市发行人 `issuer_finance` 返回引导性提示而非报错。
 - **issuer_finance 输入判定**：给银行间债(.IB)/交易所信用债(非转债) → 走 `bond_code`，返回非上市提示；给转债代码 → 走 `bond_code`，自动解析正股返回报表；给正股代码（如 `sh603938`）→ 走 `stock_code` 直查（最快）；给发行人名 → 先 `query_bond(bond_issue=...)` 归一化到债代码再判定。
 
 ### `resolve_stock_code` — 股票名称→代码
@@ -162,11 +170,13 @@ compatibility: |
 3. **宏观指标**：确认指标代码（GDP `NY.GDP.MKTP.CD` / CPI `FP.CPI.TOTL`）→ `query_worldbank` → 返回表格。
 4. **arXiv 检索**：`query_arxiv` → 整理标题/作者/PDF 链接展示。
 5. **多资产归一化对比**：依次调 `query_stock`/`query_yfinance` 落盘各 CSV → Agent 用 pandas 对齐日期、以首日收盘价为 100 计算归一化 → matplotlib 绘图保存 → 展示汇总表+图。可复用 `demos/mcp_query_demo.py`。
+6. **美股/外盘盘中分钟线与盘前盘后**：`query_yfinance(ticker=..., interval="5m", start_date=..., end_date=..., prepost=True)` → 自动走 Yahoo Finance，超免费窗口时按 `CoverageError` 提示收窄区间或改日线。
+7. **美股期权链查询**：先 `query_us_options(symbol=..., kind="expiries")` 获取到期日 → 再 `query_us_options(symbol=..., kind="chain", expiry=..., option_type="all"|"call"|"put")` 落盘期权链 CSV。
 
 ## 五、错误处理
 
 当 tool 返回错误（`Error calling ...` 开头）时：
 1. **检查参数**：日期 `YYYY-MM-DD`？`market` 对？代码是否带多余后缀？
-2. **确认数据源**：`query_yfinance` 限流/空 → 缩短 period 或 `use_yfinance=true`；`query_stock` 无数据 → 核对代码或换市场。
+2. **确认数据源**：`query_yfinance` 限流/空 → 缩短 period 或 `use_yfinance=true`；分钟线报"仅覆盖/免费深度"→ 收窄起止日期或改日线；`query_stock` 无数据 → 核对代码或换市场；`query_us_options` 空 → 先 `kind=expiries` 核对标的与到期日。
 3. **重试**：网络错误等几秒重试一次，不无限重试（避免触发频率限制）。
 4. **上报**：重试仍失败 → 告知用户失败工具/原因/已试修复/建议下一步。**严禁编造数据**。

@@ -1,4 +1,4 @@
-"""provider 共享工具:日期过滤、上游列守卫、分钟深度守卫、腾讯分钟通用路径。
+"""provider 共享工具:日期过滤、上游列守卫、分钟深度守卫、新浪分钟通用路径。
 
 分钟深度守卫是本仓库的明确设计决策(spec 2026-08-28 第三节):
 请求区间早于数据源实际覆盖时报错并给补数指引,绝不静默返回残缺数据;
@@ -114,13 +114,13 @@ def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
 
 
 def fetch_tencent_minute(symbol: str, freq: str, start_date: str, end_date: str) -> pd.DataFrame:
-    """腾讯分钟通用路径(个股/指数/ETF 共用):拉取→列名归一→守卫→区间过滤。
+    """新浪分钟通用路径(个股/指数/ETF 共用):拉取→列名归一→守卫→区间过滤。
 
     返回 DataFrame 含 ``datetime`` 列;过滤后为空时抛 ValueError。
     """
-    df = ak.stock_zh_a_minute(symbol=symbol, period=freq, adjust="")
+    df = ak.stock_zh_a_hist_min_sina(symbol=symbol, period=freq, adjust="")
     df = df.rename(columns={"day": "datetime"})
-    guard_minute_depth(df, start_date, source="腾讯")
+    guard_minute_depth(df, start_date, source="新浪")
     df = filter_by_datetime(df, start_date, end_date)
     if df.empty:
         raise ValueError(f"No minute data for {symbol} between {start_date} and {end_date}")

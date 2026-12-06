@@ -37,7 +37,7 @@ def test_query_etf_daily(monkeypatch, tmp_path):
 def test_query_etf_min_guard(monkeypatch, tmp_path):
     from local_datasource.providers import common
     fake = pd.DataFrame({"day": ["2026-08-26 09:31:00"], "open": [1.0], "close": [1.0]})
-    monkeypatch.setattr(common.ak, "stock_zh_a_minute", lambda symbol, period, adjust: fake.copy())
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     with pytest.raises(ValueError, match="补数"):
         query_etf(symbol="510300", file_path=str(tmp_path / "m.csv"),
                   period="min", start_date="2026-08-01", end_date="2026-08-27")

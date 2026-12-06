@@ -2,6 +2,7 @@
 import os
 import tempfile
 
+import pandas as pd
 import pytest
 
 from local_datasource.providers.convertible_bond import query_convertible_bond
@@ -101,6 +102,41 @@ def test_query_cb_history_requires_symbol():
     from local_datasource.providers import convertible_bond as cb
     with pytest.raises(ValueError, match="history requires"):
         cb.query_convertible_bond(kind="history", start_date="2024-01-01", end_date="2024-06-30", file_path="/tmp/x.csv")
+
+
+def test_query_cb_history_min_passes_full_day_date_range(monkeypatch, tmp_path):
+    """period=min:起止日期扩为全天边界后透传给 bond_cb_hist_min_em。"""
+    from local_datasource.providers import convertible_bond as cb
+
+    calls = []
+
+    def fake_hist_min(**kwargs):
+        calls.append(kwargs)
+        return pd.DataFrame({"时间": ["2026-01-05 09:31:00"], "开盘": [100.0]})
+
+    monkeypatch.setattr(cb.ak, "bond_cb_hist_min_em", fake_hist_min)
+    file_path, summary = cb.query_convertible_bond(
+        kind="history", symbol="sz128039",
+        start_date="2026-01-05", end_date="2026-01-05",
+        period="min", file_path=str(tmp_path / "min.csv"))
+    assert calls == [{
+        "symbol": "sz128039",
+        "start_date": "2026-01-05 00:00:00",
+        "end_date": "2026-01-05 23:59:59",
+    }]
+    assert "Rows: 1" in summary
+
+
+def test_query_cb_history_min_empty_result_raises(monkeypatch, tmp_path):
+    """period=min:区间内无数据时抛 ValueError,与日线空表报错风格一致。"""
+    from local_datasource.providers import convertible_bond as cb
+
+    monkeypatch.setattr(cb.ak, "bond_cb_hist_min_em", lambda **kwargs: pd.DataFrame())
+    with pytest.raises(ValueError, match="No minute history"):
+        cb.query_convertible_bond(
+            kind="history", symbol="sz128039",
+            start_date="2026-01-05", end_date="2026-01-05",
+            period="min", file_path=str(tmp_path / "x.csv"))
 
 
 @pytest.mark.skipif(os.environ.get("SKIP_INTEGRATION"), reason="integration")

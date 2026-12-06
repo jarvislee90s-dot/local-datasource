@@ -6,7 +6,7 @@
 
 ## 一句话介绍
 
-`local-datasource` 把 `akshare`、`yfinance`、`wbgapi`、`arxiv` 等免费公开接口封装成 16 个标准 MCP tool，覆盖 A股/港股/美股/ETF/期货/指数/期权行情、债券与可转债、全球利率与波动率（美债收益率/美联储利率/美元指数/VIX）、汇率、商品现货、带生效区间的交易规则参数表、多序列对齐合并、世界银行宏观指标与 arXiv 论文，Agent 只需要像调用本地函数一样请求数据，即可获得结构化 CSV 输出。
+`local-datasource` 把 `akshare`、`yfinance`、`wbgapi`、`arxiv` 等免费公开接口封装成 17 个标准 MCP tool，覆盖 A股/港股/美股/ETF/期货/指数/期权行情（含美股分钟线、盘前盘后与美股期权链）、债券与可转债、全球利率与波动率（美债收益率/美联储利率/美元指数/VIX）、汇率、商品现货、带生效区间的交易规则参数表、多序列对齐合并、世界银行宏观指标与 arXiv 论文，Agent 只需要像调用本地函数一样请求数据，即可获得结构化 CSV 输出。
 
 ---
 
@@ -31,15 +31,16 @@
 ## 核心特点
 
 - ✅ **A股 / 港股 / 美股**：日线行情，支持前复权/后复权。
-- ✅ **美股 / 美股 ETF / 全球资产**：默认 `akshare` 美股接口，可回退 `yfinance`（A股场内 ETF 见 `query_etf`）。
+- ✅ **美股 / 美股 ETF / 全球资产**：默认 `akshare` 美股接口，可回退 `yfinance`；支持分钟线（`1m/5m/15m/30m/60m/1h`）、盘前盘后（`prepost`），外盘期货（`GC=F`）/外汇（`EURUSD=X`）/指数（`^GSPC`）自动走 yfinance（A股场内 ETF 见 `query_etf`）。
 - ✅ **世界银行宏观指标**：GDP、CPI、人口等。
 - ✅ **arXiv 论文搜索**：标题、作者、摘要、PDF 链接结构化输出。
 - ✅ **中国境内债券**：国债收益率曲线、信用债发行信息（按代码或发行人查）、交易所行情。
-- ✅ **可转债**：一览含溢价率、强赎/回售条款、历史K线、发行人正股财务报表。
+- ✅ **可转债**：一览含溢价率、集思录强赎条款、历史K线、发行人正股财务报表。
 - ✅ **国内期货**：单合约（全历史）/主连日线与分钟、品种挂牌合约清单。
 - ✅ **国内指数**：沪深指数（2014 起）与中证系列日线，沪深指数分钟。
 - ✅ **A股场内 ETF**：日线（2012 起全历史）与分钟。
 - ✅ **期权**：ETF 期权与股指期权（IO/HO/MO）的到期月份、合约清单、单合约日线。
+- ✅ **美股期权**：到期日清单与单到期日期权链（calls/puts，含行权价/买卖价/隐含波动率/成交量/持仓量）。
 - ✅ **A股个股分钟**：`query_stock(period=min)`，与日线同一入口。
 - ✅ **全球利率与波动率**：美债收益率曲线、美联储 EFFR、美元指数（东财失败回退 Yahoo）、VIX（CBOE 直连）。
 - ✅ **汇率**：央行官方中间价、中行牌价、离岸 USDCNH、主要货币对交叉盘。
@@ -63,16 +64,22 @@
 
 ## 快速开始
 
-要求：Python >= 3.10。
+要求：Python >= 3.11.5。
 
 ```bash
 # 1. 克隆并安装
 git clone https://github.com/jarvislee90s-dot/local-datasource.git
 cd local-datasource
+
+# 方式 A（推荐）：uv，按 uv.lock 复现锁定环境
+uv sync --locked
+
+# 方式 B：pip
 pip install -e .
 
 # 2. 启动 MCP 服务
-local-datasource
+local-datasource            # pip 安装后
+uv run local-datasource     # 或使用 uv 环境
 
 # 3. 在 Agent 的 MCP 配置中添加
 {
@@ -91,7 +98,7 @@ local-datasource
 | 数据类型 | 工具 | 底层接口 | 是否需 API Key |
 |---|---|---|---|
 | A股（日线含换手率/流通股本/成交额，分钟）/ 港股 / 美股 历史行情 | `query_stock` | `akshare` | 否 |
-| 美股 / 美股 ETF / 全球资产 | `query_yfinance` | `akshare`（默认）/ `yfinance`（备选） | 否 |
+| 美股 / 美股 ETF / 全球资产（日线/分钟、盘前盘后、外盘期货与指数） | `query_yfinance` | `akshare`（默认）/ `yfinance`（分钟、盘前盘后与 `=F`/`=X` 后缀或 `^` 前缀自动路由） | 否 |
 | 世界银行宏观指标 | `query_worldbank` | `wbgapi` | 否 |
 | arXiv 学术论文 | `query_arxiv` | `arxiv` | 否 |
 | 中国境内债券（国债收益率曲线/信用债发行信息/交易所行情） | `query_bond` | `akshare` | 否 |
@@ -101,6 +108,7 @@ local-datasource
 | 国内指数（沪深/中证系列，日线/分钟） | `query_index` | `akshare`（新浪/腾讯/中证官网） | 否 |
 | A股场内 ETF（日线/分钟） | `query_etf` | `akshare`（新浪/腾讯） | 否 |
 | 期权（ETF期权/股指期权：月份/清单/日线） | `query_options` | `akshare`（新浪/上交所/CFFEX） | 否 |
+| 美股期权（到期日清单/单到期日期权链 calls/puts） | `query_us_options` | `yfinance` | 否 |
 | 美债收益率/美联储 EFFR/美元指数/VIX（全球利率与波动率） | `query_global_rates` | 东财数据中心 / 新浪 / 纽约联储 / CBOE / yfinance（回退） | 否 |
 | 汇率（官方中间价/中行牌价/离岸 USDCNH/主要货币对） | `query_fx` | 外汇局 / 新浪 / yfinance | 否 |
 | 商品现货（上金所贵金属/生意社大宗含基差） | `query_spot` | `akshare`（上金所/生意社 100ppi） | 否 |
@@ -120,7 +128,9 @@ local-datasource
 - **期货**：直接给合约/主连代码（`IM2612`/`IM0`/`IM主连` 自动归一）；查挂牌合约用 `query_futures(kind=contracts, symbol=品种如IM)`（合约清单走交易所官方挂牌表，DCE/GFEX 品种忽略 `trade_date`，返回当前挂牌）
 - **指数**：`000852`/`sh000300` 自动补交易所前缀走新浪；中证系列 `930xxx/950xxx` 自动走中证官网源（慢约 10 秒，无分钟）
 - **ETF**：`510300` 按首位自动补 `sh`/`sz` 前缀
-- **期权**：先 `query_options(kind=months/contracts, underlying=...)` 拿到期月份/合约代码，再 `kind=hist` 查日线；合约代码宽容格式（`IO2706-P-5600` 与 `io2706p5600` 等价）
+- **期权（境内）**：先 `query_options(kind=months/contracts, underlying=...)` 拿到期月份/合约代码，再 `kind=hist` 查日线；合约代码宽容格式（`IO2706-P-5600` 与 `io2706p5600` 等价）
+- **美股期权**：先 `query_us_options(kind=expiries, symbol=...)` 获取到期日，再 `query_us_options(kind=chain, symbol=..., expiry=..., option_type=all|call|put)` 查期权链
+- **美股分钟线 / 外盘期货与指数**：`query_yfinance` 传 `interval`（`1m/5m/15m/30m/60m/1h`）、`prepost=true` 或外盘代码（`^` 前缀、`=F`/`=X` 后缀）时自动路由至 Yahoo Finance
 
 城投/非上市发行人无上市股票，`resolve_stock_code` 返回空候选；其债券的 `issuer_finance` 返回引导性提示（免费层无财务，建议查 Wind/企业预警通）。
 
@@ -147,7 +157,8 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 ├── SKILL.md                        # Agent 执行手册
 ├── README.md                       # 项目介绍（本文档）
 ├── CHANGELOG.md                    # 里程碑变更记录
-├── pyproject.toml                  # Python 包配置与依赖
+├── pyproject.toml                  # Python 包配置与依赖（含主版本上界）
+├── uv.lock                         # uv 依赖锁文件（uv sync --locked 复现环境）
 ├── config.yaml                     # 可选配置文件
 ├── src/local_datasource/           # MCP server 源码
 │   ├── server.py                   # 服务入口：注册 tools、处理调用
@@ -158,7 +169,7 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 │   ├── assets/
 │   │   └── trading_rules.yaml      # 交易规则参数静态表（附录 B 调研，随包分发）
 │   └── providers/                  # 各数据源适配器
-│       ├── common.py               # 共享工具：日期过滤、分钟深度守卫、腾讯分钟路径
+│       ├── common.py               # 共享工具：日期过滤、分钟深度守卫、新浪分钟路径
 │       ├── stock.py                # A/HK/US 股票（日线/A股分钟）+ resolve_stock_code 名称反查
 │       ├── yahoo.py                # 美股/全球资产
 │       ├── worldbank.py            # 世界银行
@@ -169,6 +180,7 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 │       ├── index.py                # 国内指数（沪深/中证系列）
 │       ├── etf.py                  # A股场内 ETF
 │       ├── options.py              # 期权（ETF/股指：月份/清单/日线）
+│       ├── us_options.py           # 美股期权（到期日清单/期权链）
 │       ├── global_rates.py         # 全球利率（美债收益率/美联储 EFFR/美元指数/VIX）
 │       ├── fx.py                   # 外汇（中间价/中行牌价/离岸 USDCNH/交叉盘）
 │       ├── spot.py                 # 现货（上金所贵金属/生意社大宗含基差）
@@ -182,10 +194,10 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 
 ## 依赖
 
-- Python >= 3.10
+- Python >= 3.11.5
 - `mcp`：MCP 服务器框架
 - `akshare`：A股/港股/美股/ETF/债券/可转债 行情
-- `yfinance`：Yahoo Finance 备选接口
+- `yfinance`：美股/外盘分钟线、盘前盘后、外盘期货/指数/外汇及美股期权链接口
 - `wbgapi`：世界银行数据
 - `arxiv`：arXiv 论文搜索
 - `pandas`：数据处理
@@ -200,6 +212,10 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 ## 安装
 
 ```bash
+# 方式 A（推荐）：按 uv.lock 复现锁定环境
+uv sync --locked
+
+# 方式 B：标准 pip 可编辑安装
 pip install -e .
 ```
 
@@ -373,6 +389,21 @@ Tool：`query_yfinance`
 }
 ```
 
+查询分钟线或盘前盘后时无需显式 `use_yfinance`（自动路由到 Yahoo Finance）：
+
+```json
+{
+  "ticker": "AAPL",
+  "interval": "5m",
+  "start_date": "2026-12-01",
+  "end_date": "2026-12-05",
+  "prepost": true,
+  "file_path": "/tmp/aapl_5m.csv"
+}
+```
+
+外盘期货/外汇/指数代码（`GC=F`/`EURUSD=X`/`^GSPC`）同样自动走 yfinance。分钟线免费深度有限（1m 约 7 天、5/15/30m 约 60 天、60m 约 730 天），超出覆盖会报错并给补数指引。
+
 ### 查询世界银行：中国 GDP 现价
 
 ```json
@@ -527,6 +558,28 @@ Tool：`query_etf`（日线去 `period/freq` 加日期区间；日线源无复�
 
 Tool：`query_options`（合约清单 `kind: contracts`；日线 `kind: hist, symbol: "IO2706-P-5600"`）
 
+### 查询美股期权：AAPL 到期日 → 期权链
+
+```json
+{
+  "symbol": "AAPL",
+  "kind": "expiries",
+  "file_path": "/tmp/aapl_expiries.csv"
+}
+```
+
+```json
+{
+  "symbol": "AAPL",
+  "kind": "chain",
+  "expiry": "2026-12-18",
+  "option_type": "call",
+  "file_path": "/tmp/aapl_chain.csv"
+}
+```
+
+Tool：`query_us_options`（先 `kind: expiries` 拿到期日，再 `kind: chain` 查 calls/puts；`option_type` 可选 `all`/`call`/`put`）
+
 ### 查询美债收益率
 
 ```json
@@ -650,7 +703,7 @@ python -m pytest tests/ -v              # 全量(含联网冒烟)
 SKIP_INTEGRATION=1 python -m pytest tests/ -q   # 仅离线
 ```
 
-包含配置加载、格式化、缓存与 CLI、15 个 provider 的测试、MCP server 工具注册（16 个 tool）。
+包含配置加载、格式化、缓存与 CLI、16 个 provider 的测试、MCP server 工具注册（17 个 tool）。
 
 ---
 

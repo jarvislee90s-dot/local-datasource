@@ -143,7 +143,7 @@ def test_sy_allows_365_days_and_calls_akshare(monkeypatch, tmp_path):
         kind="sy", symbols=["CU"], file_path=str(tmp_path / "s.csv"),
         start_date="2026-01-01", end_date="2027-01-01")  # 365 天,放行
     assert len(calls) == 1, "365 天应放行并发起调用"
-    assert calls[0] == {"start_day": "2026-01-01", "end_day": "2027-01-01", "vars_list": ["CU"]}
+    assert calls[0] == {"start_date": "2026-01-01", "end_date": "2027-01-01", "symbols": "CU"}
     out = pd.read_csv(file_path)
     assert "dom_basis" in out.columns
 
@@ -196,14 +196,14 @@ def test_sy_symbols_normalized(monkeypatch, tmp_path):
     for raw in ["cu", [" cu ", "RB"], ["CU", "cu", " RB "]]:
 
         def recorder(**kwargs):
-            calls.append(kwargs["vars_list"])
+            calls.append(kwargs["symbols"])
             return _fake_sy_df(**kwargs)
 
         monkeypatch.setattr(spot.ak, "futures_spot_price_daily", recorder)
         file_path, _ = query_spot(
             kind="sy", symbols=raw, file_path=str(tmp_path / "s.csv"),
             start_date="2026-01-01", end_date="2026-06-30")
-    assert calls == [["CU"], ["CU", "RB"], ["CU", "RB"]]
+    assert calls == ["CU", "CU,RB", "CU,RB"]
 
 
 def test_sy_empty_result_raises(monkeypatch, tmp_path):

@@ -38,7 +38,7 @@ def test_tenure_only_for_treasury(tmp_path):
 # ---------- us_treasury(monkeypatch,不连网) ----------
 
 def _fake_em_full():
-    """bond_zh_us_rate 中文列样例(13 列全字段,2 行)。"""
+    """bond_zh_us_yield_em 中文列样例(13 列全字段,2 行)。"""
     return pd.DataFrame({
         "日期": ["1990-12-19", "2026-09-04"],
         "中国国债收益率2年": [None, 1.2430],
@@ -57,7 +57,7 @@ def _fake_em_full():
 
 
 def test_us_treasury_eastmoney_columns(monkeypatch, tmp_path):
-    monkeypatch.setattr(gr.ak, "bond_zh_us_rate", lambda start_date: _fake_em_full())
+    monkeypatch.setattr(gr.ak, "bond_zh_us_yield_em", lambda start_date: _fake_em_full())
     file_path, _ = query_global_rates(kind="us_treasury", file_path=str(tmp_path / "t.csv"))
     out = pd.read_csv(file_path)
     assert list(out.columns) == ["date", "us_2y", "us_5y", "us_10y", "us_30y", "us_10y_2y"]
@@ -79,7 +79,7 @@ def test_us_treasury_invalid_tenure_raises(tmp_path):
 def test_us_treasury_eastmoney_column_drift_raises(monkeypatch, tmp_path):
     """上游列漂移守卫:缺美国列时报可读错误而非裸 KeyError。"""
     drifted = _fake_em_full().drop(columns=["美国国债收益率10年"])
-    monkeypatch.setattr(gr.ak, "bond_zh_us_rate", lambda start_date: drifted)
+    monkeypatch.setattr(gr.ak, "bond_zh_us_yield_em", lambda start_date: drifted)
     with pytest.raises(ValueError, match="列名不受支持"):
         query_global_rates(kind="us_treasury", file_path=str(tmp_path / "x.csv"))
 
@@ -106,7 +106,7 @@ def test_us_treasury_short_tenure_routes_to_sina(monkeypatch, tmp_path):
         raise AssertionError("短端期限不应调用东财全表接口")
 
     monkeypatch.setattr(gr.ak, "bond_gb_us_sina", fake_sina)
-    monkeypatch.setattr(gr.ak, "bond_zh_us_rate", must_not_call)
+    monkeypatch.setattr(gr.ak, "bond_zh_us_yield_em", must_not_call)
     file_path, _ = query_global_rates(
         kind="us_treasury", file_path=str(tmp_path / "s.csv"), tenure="3m")
     assert called["symbol"] == "美国3月期国债"

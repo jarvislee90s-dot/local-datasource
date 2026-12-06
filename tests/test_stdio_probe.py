@@ -12,6 +12,8 @@ import sys
 
 import pytest
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from local_datasource import server
 from local_datasource.providers.common import CoverageError
 
@@ -66,10 +68,10 @@ def test_initialize_returns_server_info(probe):
     assert resp["result"]["serverInfo"]["name"] == "local-datasource"
 
 
-def test_tools_list_has_16(probe):
+def test_tools_list_has_17(probe):
     _handshake(probe)
     resp = probe.request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len({t["name"] for t in resp["result"]["tools"]}) == 16
+    assert len({t["name"] for t in resp["result"]["tools"]}) == 17
 
 
 def test_tools_call_returns_csv_preview(probe, tmp_path):
@@ -128,3 +130,34 @@ def test_coverage_error_wrapped_in_process(monkeypatch):
     assert text.startswith("Error calling query_futures")
     assert "补数" in text
     assert "Error executing tool" not in text
+
+
+# ---------- Issue #3：未知工具名必须保持协议级错误，不被包装成业务文本 ----------
+
+def test_safe_summary_unknown_tool_raises_unknown_tool_error():
+    """_safe_summary 仅放行内部 _UnknownToolError；未知工具名原样抛出（1.x 协议语义回归）。"""
+    with pytest.raises(ToolError, match="Unknown tool: no_such_tool") as exc_info:
+        server._safe_summary("no_such_tool", {})
+    assert type(exc_info.value) is server._UnknownToolError
+
+
+def test_plain_tool_error_still_wrapped_as_business_text(monkeypatch):
+    """业务路径抛出的普通 ToolError 不得被放行：仍包装成 Error calling 文本。"""
+    def _boom(**kwargs):
+        raise ToolError("resolver failed")
+
+    monkeypatch.setattr(server, "_query_futures", _boom)
+    text = server._safe_summary("query_futures", {"symbol": "IM0", "file_path": "x.csv"})
+    assert text == "Error calling query_futures: resolver failed"
+
+
+def test_unknown_tool_call_returns_protocol_error(probe):
+    """stdio tools/call 未知工具名：2.x 以 isError=True 的结果回传（非 Error calling 文本）。"""
+    _handshake(probe)
+    resp = probe.request({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+        "name": "no_such_tool", "arguments": {},
+    }})
+    assert resp["result"]["isError"] is True
+    text = resp["result"]["content"][0]["text"]
+    assert text == "Unknown tool: no_such_tool"
+    assert "Error calling" not in text

@@ -1,6 +1,6 @@
 """全球利率 provider:美债收益率曲线 + 美联储 EFFR + 美元指数 + VIX。
 
-- us_treasury:东财 ``bond_zh_us_rate`` 全表(1990-12-19 起)选美国列,
+- us_treasury:东财 ``bond_zh_us_yield_em`` 全表(1990-12-19 起)选美国列,
   输出 2/5/10/30Y 与 10Y-2Y 利差;短端(1m/3m/4m/6m/1y/7y/20y)走新浪
   ``bond_gb_us_sina``,仅近 1000 交易日
 - fed_rate:纽约联储官方 EFFR API(markets.newyorkfed.org,免 key)。
@@ -96,12 +96,12 @@ def _query_us_treasury(tenure: str | None, start_date: str | None, end_date: str
         )
     if tenure != "all" and tenure not in _LONG_TENURES:
         raise ValueError(f"Unsupported tenure: {tenure}, use one of {list(_VALID_TENURES)}")
-    df = ak.bond_zh_us_rate(start_date="19901219")
+    df = ak.bond_zh_us_yield_em(start_date="19901219")
     if df.empty:
-        raise ValueError("No US treasury data returned by bond_zh_us_rate")
+        raise ValueError("No US treasury data returned by bond_zh_us_yield_em")
     keep = ["date"] + ([f"us_{tenure}"] if tenure != "all" else list(_EM_US_COLUMNS.values()))
     cn_names = {"date": "日期", **{v: k for k, v in _EM_US_COLUMNS.items()}}
-    require_columns(df, [cn_names[c] for c in keep], "东财 bond_zh_us_rate")
+    require_columns(df, [cn_names[c] for c in keep], "东财 bond_zh_us_yield_em")
     df = df.rename(columns={"日期": "date", **_EM_US_COLUMNS})
     df = filter_by_date(df[keep], start_date, end_date)
     return df.sort_values("date").reset_index(drop=True)

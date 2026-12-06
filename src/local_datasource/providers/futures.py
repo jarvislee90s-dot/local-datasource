@@ -109,7 +109,7 @@ def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -
 
 def _query_hist_minute(code: str, freq: str, start_date: str, end_date: str) -> pd.DataFrame:
     """分钟:新浪源约 4 个交易日,超覆盖由守卫报错(不静默降级)。"""
-    df = ak.futures_zh_minute_sina(symbol=code, period=freq)
+    df = ak.futures_zh_min_sina(symbol=code, period=freq)
     guard_minute_depth(df, start_date, source="新浪")
     df = filter_by_datetime(df, start_date, end_date)
     if df.empty:

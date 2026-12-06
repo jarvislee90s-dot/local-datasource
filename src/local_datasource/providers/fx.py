@@ -1,9 +1,9 @@
 """外汇 provider:人民币中间价 + 中行牌价 + 离岸 USDCNH + 交叉盘。
 
-- mid:央行中间价 ``currency_boc_safe`` 全表(1994-01-01 起,25 币种),
+- mid:央行中间价 ``fx_central_parity_safe`` 全表(1994-01-01 起,25 币种),
   值保持"100 外币 = X 人民币"官方口径原样不换算;``currency`` 传逗号分隔
   币种代码(如 ``usd,eur``)时只输出指定列
-- bochina:新浪中行人民币牌价 ``currency_boc_sina``,数据约 2012 年起,
+- bochina:新浪中行人民币牌价 ``fx_boc_rate_sina``,数据约 2012 年起,
   长区间分页拉取较慢;``symbol`` 为币种中文名(如 ``美元``/``港币``),
   起止日期必填(akshare 缺省值是任取的示例区间,静默透传会拿到错数据)
 - usdcnh / cross:Yahoo Finance 日线收盘价(``USDCNH=X`` / ``<PAIR>=X``);
@@ -81,17 +81,17 @@ def _select_mid_currencies(currency: str | None) -> list[str]:
 def _query_mid(currency: str | None, start_date: str | None, end_date: str | None) -> pd.DataFrame:
     """央行中间价全表:输出 date + 币种小写列,值保持"100 外币"口径原样(不 dropna,
     早期年份多数币种本就无牌价)。"""
-    df = ak.currency_boc_safe()
+    df = ak.fx_central_parity_safe()
     if df is None or df.empty:
-        raise ValueError("央行中间价(currency_boc_safe)返回空数据")
-    require_columns(df, ["日期"], "央行中间价 currency_boc_safe")
+        raise ValueError("央行中间价(fx_central_parity_safe)返回空数据")
+    require_columns(df, ["日期"], "央行中间价 fx_central_parity_safe")
     unknown = [c for c in df.columns if c != "日期" and c not in _BOC_SAFE_COLUMNS]
     if unknown:
         raise ValueError(
-            f"currency_boc_safe 出现未映射币种列 {unknown},请检查 akshare 版本并在 fx.py 补充映射"
+            f"fx_central_parity_safe 出现未映射币种列 {unknown},请检查 akshare 版本并在 fx.py 补充映射"
         )
     keep_cn = _select_mid_currencies(currency)
-    require_columns(df, keep_cn, "央行中间价 currency_boc_safe")
+    require_columns(df, keep_cn, "央行中间价 fx_central_parity_safe")
     df = df.rename(columns={"日期": "date", **_BOC_SAFE_COLUMNS})
     keep = ["date"] + [_BOC_SAFE_COLUMNS[c] for c in keep_cn]
     df = filter_by_date(df[keep], start_date, end_date)
@@ -111,17 +111,17 @@ def _query_bochina(symbol: str | None, start_date: str | None, end_date: str | N
             "kind=bochina 需提供 start_date 与 end_date(YYYY-MM-DD;"
             "akshare 缺省值是任取的示例区间,静默透传会拿到错数据)"
         )
-    df = ak.currency_boc_sina(
+    df = ak.fx_boc_rate_sina(
         symbol=symbol.strip(),
         start_date=to_compact_date(start_date, default_today=False),
         end_date=to_compact_date(end_date, default_today=False),
     )
     if df is None or df.empty:
         raise ValueError(
-            f"中行牌价(currency_boc_sina, symbol={symbol})在 {start_date}~{end_date} 返回空数据"
+            f"中行牌价(fx_boc_rate_sina, symbol={symbol})在 {start_date}~{end_date} 返回空数据"
             f"(数据约 2012 年起;币种中文名如 '美元'/'港币')"
         )
-    require_columns(df, list(_BOC_SINA_COLUMNS), "新浪 currency_boc_sina")
+    require_columns(df, list(_BOC_SINA_COLUMNS), "新浪 fx_boc_rate_sina")
     df = filter_by_date(df.rename(columns=_BOC_SINA_COLUMNS), start_date, end_date)
     if df.empty:
         raise ValueError(f"中行牌价 symbol={symbol} 在 {start_date}~{end_date} 区间无数据")

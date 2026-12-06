@@ -83,14 +83,14 @@ def query_stock(
 
     if market == "a":
         symbol = _normalize_a_code(ticker)
-        df = ak.stock_zh_a_daily(symbol=symbol, start_date=start_fmt, end_date=end_fmt, adjust=adjust)
+        df = ak.stock_zh_a_hist_sina(symbol=symbol, start_date=start_fmt, end_date=end_fmt, adjust=adjust)
     elif market == "hk":
         symbol = _normalize_hk_code(ticker)
-        df = ak.stock_hk_daily(symbol=symbol)
+        df = ak.stock_hk_hist_sina(symbol=symbol)
         df = filter_by_date(df, start_date, end_date)
     elif market == "us":
         symbol = _normalize_us_code(ticker)
-        df = ak.stock_us_daily(symbol=symbol)
+        df = ak.stock_us_hist_sina(symbol=symbol)
         df = filter_by_date(df, start_date, end_date)
     else:
         raise ValueError(f"Unsupported market: {market}")

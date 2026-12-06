@@ -1,8 +1,8 @@
 """MCP Server 入口（mcp 2.x ``MCPServer``，stdio 传输）。
 
-注册 16 个 tool（清单与 1.x build_tools() 一致）：
+注册 17 个 tool（16 个存量 tool 与 1.x build_tools() 一致，另加美股期权）：
 - ``query_stock``：A 股 / 港股 / 美股
-- ``query_yfinance``：美股/全球资产（默认 akshare，可选 yfinance）
+- ``query_yfinance``：美股/全球资产（默认 akshare，可选 yfinance；分钟线/盘前盘后/外盘自动路由）
 - ``query_worldbank``：世界银行宏观指标
 - ``query_arxiv``：arXiv 学术论文
 - ``query_bond``：中国境内债券（国债收益率曲线/信用债发行信息/交易所行情）
@@ -12,6 +12,7 @@
 - ``query_index``：国内指数(沪深/中证系列,日线/分钟)
 - ``query_etf``：A股场内 ETF(日线/分钟)
 - ``query_options``：期权(ETF期权/股指期权:月份/清单/日线)
+- ``query_us_options``：美股期权(到期日清单/单到期日期权链)
 - ``query_global_rates``：全球利率(美债收益率曲线/美联储 EFFR/美元指数/VIX)
 - ``query_fx``：外汇(人民币中间价/中行牌价/离岸 USDCNH/交叉盘)
 - ``query_spot``：现货(上金所贵金属/生意社大宗含基差)
@@ -22,7 +23,8 @@
 
 参数注解（Annotated/Literal/Field）即客户端可见 schema；工具 docstring 即工具描述
 （逐字取自基线 build_tools() 的对应 description）。错误经 _safe_summary 统一包装：
-业务异常以 `Error calling <name>: ...` 文本回传，不被 2.x 吞成裸 `Error executing tool`。
+业务异常以 `Error calling <name>: ...` 文本回传，不被 2.x 吞成裸 `Error executing tool`；
+仅未知工具名（_UnknownToolError）按协议级 isError=True 回传，普通 ToolError 仍走业务文本包装。
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from local_datasource.config import load_config
 
@@ -59,12 +62,17 @@ from local_datasource.providers.stock import (
     query_stock as _query_stock,
     resolve_stock_code as _resolve_stock_code,
 )
+from local_datasource.providers.us_options import query_us_options as _query_us_options
 from local_datasource.providers.worldbank import query_worldbank as _query_worldbank
 from local_datasource.providers.yahoo import query_yfinance as _query_yfinance
 
 APP_NAME = "local-datasource"
 
 mcp = MCPServer(APP_NAME)
+
+
+class _UnknownToolError(ToolError):
+    """内部信号：工具名不存在。_safe_summary 仅放行此子类，避免误放行业务路径的普通 ToolError。"""
 
 
 def _summary_for(name: str, arguments: dict[str, Any]) -> str:
@@ -94,6 +102,8 @@ def _summary_for(name: str, arguments: dict[str, Any]) -> str:
         _, summary = _query_etf(**arguments)
     elif name == "query_options":
         _, summary = _query_options(**arguments)
+    elif name == "query_us_options":
+        _, summary = _query_us_options(**arguments)
     elif name == "query_global_rates":
         _, summary = _query_global_rates(**arguments)
     elif name == "query_fx":
@@ -105,20 +115,23 @@ def _summary_for(name: str, arguments: dict[str, Any]) -> str:
     elif name == "query_trading_rules":
         _, summary = _query_trading_rules(**arguments)
     else:
-        raise ValueError(f"Unknown tool: {name}")
+        raise _UnknownToolError(f"Unknown tool: {name}")
     return summary
 
 
 def _safe_summary(name: str, arguments: dict[str, Any]) -> str:
     """统一错误捕获：业务异常以 `Error calling <name>: ...` 文本回传（fe9ed77 教训：
-    mcp 2.x 会把未捕获异常吞成只有 `Error executing tool <name>`，补数指引到不了客户端）。"""
+    mcp 2.x 会把未捕获异常吞成只有 `Error executing tool <name>`，补数指引到不了客户端）。
+    仅未知工具名（_UnknownToolError）不包装，按 2.x 语义以 isError=True 的协议级错误回传。"""
     try:
         return _summary_for(name, dict(arguments))
+    except _UnknownToolError:
+        raise
     except Exception as e:  # noqa: BLE001
         return f"Error calling {name}: {e}"
 
 
-# ---- 16 个薄工具函数:统一模式=参数注解(Annotated/Literal/Field)即 schema,
+# ---- 17 个薄工具函数:统一模式=参数注解(Annotated/Literal/Field)即 schema,
 # docstring 即工具描述(逐字取自 1.x 基线 build_tools()),函数体一行转发 _safe_summary ----
 
 
@@ -142,17 +155,20 @@ def query_futures(
 
 @mcp.tool(structured_output=False)
 def query_yfinance(
-    ticker: Annotated[str, Field(description="Ticker, e.g. AAPL, SPY, GLD")],
+    ticker: Annotated[str, Field(description="Ticker, e.g. AAPL, SPY, GLD, GC=F, ^GSPC")],
     file_path: Annotated[str, Field(description="Output CSV file path")],
     period: Literal["1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "max"] = "1y",
     start_date: Annotated[str | None, Field(description="Optional start date YYYY-MM-DD")] = None,
     end_date: Annotated[str | None, Field(description="Optional end date YYYY-MM-DD")] = None,
     use_yfinance: Annotated[bool | None, Field(description="Use yfinance instead of akshare")] = None,
+    interval: Annotated[Literal["1m", "5m", "15m", "30m", "60m", "1h", "1d"], Field(description="K-line interval; minute intervals auto-route to yfinance (1m ~7d, 5/15/30m ~60d, 60m ~730d free depth)")] = "1d",
+    prepost: Annotated[bool, Field(description="Include pre/post market hours; auto-routes to yfinance")] = False,
 ) -> str:
-    """Query historical prices for US/global tickers. Defaults to akshare (free, no key); set use_yfinance=true to fall back to Yahoo Finance."""
+    """Query historical prices for US/global tickers. Defaults to akshare (free, no key); set use_yfinance=true to fall back to Yahoo Finance. Minute intervals, prepost=true, and futures/FX/index tickers (=F, =X, ^) auto-route to Yahoo Finance."""
     return _safe_summary("query_yfinance", {
         "ticker": ticker, "file_path": file_path, "period": period,
         "start_date": start_date, "end_date": end_date, "use_yfinance": use_yfinance,
+        "interval": interval, "prepost": prepost,
     })
 
 
@@ -242,7 +258,7 @@ def query_bond(
     bond_issue: Annotated[str | None, Field(description="Issuer name e.g. 成都东方广益 (issue_info, returns latest bond by issue date, mutually exclusive with bond_code)")] = None,
     symbol: Annotated[str | None, Field(description="Exchange bond symbol e.g. sh019623 (credit_daily)")] = None,
 ) -> str:
-    """Query China onshore bonds. Output is written to file_path as CSV. kind=yield_curve: 国债到期收益率曲线 (bond_china_yield). kind=issue_info: 信用债发行信息含评级 (bond_info_cm). kind=credit_daily: 信用债交易所日行情 (bond_zh_hs_daily). 已知限制(akshare免费层无): 中债估值YTM/全价、赎回回售条款详情、剩余期限、城投发行人财务。"""
+    """Query China onshore bonds. Output is written to file_path as CSV. kind=yield_curve: 国债到期收益率曲线 (bond_china_yield). kind=issue_info: 信用债发行信息含评级 (bond_info_cm). kind=credit_daily: 信用债交易所日行情 (bond_zh_hs_daily_sina). 已知限制(akshare免费层无): 中债估值YTM/全价、赎回回售条款详情、剩余期限、城投发行人财务。"""
     return _safe_summary("query_bond", {
         "kind": kind, "file_path": file_path, "start_date": start_date, "end_date": end_date,
         "bond_code": bond_code, "bond_issue": bond_issue, "symbol": symbol,
@@ -262,7 +278,7 @@ def query_convertible_bond(
     report_type: Annotated[Literal["资产负债表", "利润表", "现金流量表"], Field(description="Financial report type (issuer_finance)")] = "资产负债表",
     keyword: Annotated[str | None, Field(description="Keyword filter (overview, optional)")] = None,
 ) -> str:
-    """Query China convertible bonds. Output is written to file_path as CSV. kind=overview: 全市场一览含转股溢价率/评级/规模 (bond_zh_cov). kind=terms: 强赎/回售/下修条款+剩余期限 (集思录). kind=history: 单只转债历史K线 daily/min (bond_zh_hs_cov_daily/min). kind=issuer_finance: 发行人正股三大报表;城投/非上市发行人返回引导性提示。"""
+    """Query China convertible bonds. Output is written to file_path as CSV. kind=overview: 全市场一览含转股溢价率/评级/规模 (bond_cb_list_em). kind=terms: 集思录可转债强赎条款表(含强赎状态/到期日/最后交易日). kind=history: 单只转债历史K线 daily/min (bond_cb_daily_sina/bond_cb_hist_min_em). kind=issuer_finance: 发行人正股三大报表;城投/非上市发行人返回引导性提示。"""
     return _safe_summary("query_convertible_bond", {
         "kind": kind, "file_path": file_path, "symbol": symbol, "start_date": start_date,
         "end_date": end_date, "period": period, "bond_code": bond_code,
@@ -327,6 +343,21 @@ def query_options(
     return _safe_summary("query_options", {
         "kind": kind, "file_path": file_path, "underlying": underlying, "symbol": symbol,
         "start_date": start_date, "end_date": end_date, "trade_date": trade_date,
+    })
+
+
+@mcp.tool(structured_output=False)
+def query_us_options(
+    symbol: Annotated[str, Field(description="US underlying ticker, e.g. AAPL, SPY")],
+    kind: Annotated[Literal["expiries", "chain"], Field(description="Query type: expiries (expiry list) or chain (option chain)")],
+    file_path: Annotated[str, Field(description="Output CSV file path")],
+    expiry: Annotated[str | None, Field(description="Expiry date YYYY-MM-DD (chain, required; query expiries first)")] = None,
+    option_type: Annotated[Literal["all", "call", "put"], Field(description="Option type filter (chain)")] = "all",
+) -> str:
+    """Query US options via Yahoo Finance. Output is written to file_path as CSV. kind=expiries: 到期日清单(symbol,expiry). kind=chain: 单到期日期权链(calls/puts 含行权价/买卖价/隐含波动率/成交量/持仓量; expiry 必填,可先用 kind=expiries 查)."""
+    return _safe_summary("query_us_options", {
+        "symbol": symbol, "kind": kind, "file_path": file_path,
+        "expiry": expiry, "option_type": option_type,
     })
 
 

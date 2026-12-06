@@ -135,7 +135,7 @@ def test_query_futures_min_guard_raises(monkeypatch, tmp_path):
         "datetime": ["2026-08-26 09:31:00", "2026-08-27 15:00:00"],
         "open": [1.0, 1.1], "close": [1.0, 1.1], "volume": [10, 11], "hold": [5, 6],
     })
-    monkeypatch.setattr(futures.ak, "futures_zh_minute_sina", lambda symbol, period: fake.copy())
+    monkeypatch.setattr(futures.ak, "futures_zh_min_sina", lambda symbol, period: fake.copy())
     with pytest.raises(ValueError, match="补数"):
         query_futures(symbol="IM2612", file_path=str(tmp_path / "m.csv"),
                       period="min", start_date="2026-08-01", end_date="2026-08-27")
