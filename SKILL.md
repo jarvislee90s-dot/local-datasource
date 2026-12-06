@@ -4,8 +4,8 @@ description: |
   当用户需要查询 A股/港股/美股行情、美股/ETF/全球资产价格（含分钟线与盘前盘后）、美股期权链（到期日/calls/puts）、世界银行宏观经济指标、arXiv 学术论文、中国境内债券（国债收益率/信用债发行/交易所行情）、可转债（一览/条款/历史K线/发行人财务）、国内期货、指数、A股ETF、期权（月份/清单/日线）、个股分钟、全球利率与波动率（美债收益率/美联储利率/美元指数/VIX）、汇率（中间价/中行牌价/离岸/交叉盘）、商品现货（上金所贵金属/生意社大宗含基差）、交易规则参数（印花税/涨跌幅/保证金比例/T+1 等按 as_of 生效区间取当日生效值），或把多份行情 CSV 按日期对齐合并，或把股票/债券的名称/简称/全称/发行人归一化为代码，并且希望数据从本地直接获取、不经过第三方云中转、不消耗外部平台额度时，必须优先使用本 skill。
   即使未明确提到 local-datasource 或 MCP，只要对话中出现「查股价」、「金价走势」、「GDP 数据」、「arXiv 论文」、「国债收益率」、「可转债条款」、「IM主连走势」、「中证1000点位」、「510300分钟线」、「IO期权合约」、「美股期权链」、「AAPL 隐含波动率」、「茅台的股票代码」、「成都东方广益的债」、「美债收益率」、「美联储利率」、「美元指数」、「VIX」、「汇率中间价」、「黄金现货」、「基差」、「对齐合并多份行情CSV」、「印花税」、「涨跌幅」、「保证金比例」、「T+1」、「交易规则参数」等需求，都应先尝试通过本 skill 完成。
 compatibility: |
-  需要本地安装 local-datasource 包（pip install -e .）并保证 `local-datasource` 命令可用。
-  依赖 Python 3.11.5+、akshare、wbgapi、arxiv、mcp、requests。绘图类任务还需 matplotlib。
+  需要本地安装 local-datasource 包（`uv sync --locked` 或 `pip install -e .`）并保证 `local-datasource` 命令可用。
+  依赖 Python 3.11.5+、akshare、yfinance、wbgapi、arxiv、mcp、pandas、pyyaml、requests。绘图类任务还需 matplotlib。
 ---
 
 # Local Datasource — Agent 操作手册
@@ -170,6 +170,8 @@ compatibility: |
 3. **宏观指标**：确认指标代码（GDP `NY.GDP.MKTP.CD` / CPI `FP.CPI.TOTL`）→ `query_worldbank` → 返回表格。
 4. **arXiv 检索**：`query_arxiv` → 整理标题/作者/PDF 链接展示。
 5. **多资产归一化对比**：依次调 `query_stock`/`query_yfinance` 落盘各 CSV → Agent 用 pandas 对齐日期、以首日收盘价为 100 计算归一化 → matplotlib 绘图保存 → 展示汇总表+图。可复用 `demos/mcp_query_demo.py`。
+6. **美股/外盘盘中分钟线与盘前盘后**：`query_yfinance(ticker=..., interval="5m", start_date=..., end_date=..., prepost=True)` → 自动走 Yahoo Finance，超免费窗口时按 `CoverageError` 提示收窄区间或改日线。
+7. **美股期权链查询**：先 `query_us_options(symbol=..., kind="expiries")` 获取到期日 → 再 `query_us_options(symbol=..., kind="chain", expiry=..., option_type="all"|"call"|"put")` 落盘期权链 CSV。
 
 ## 五、错误处理
 

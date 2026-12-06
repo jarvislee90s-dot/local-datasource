@@ -128,7 +128,9 @@ uv run local-datasource     # 或使用 uv 环境
 - **期货**：直接给合约/主连代码（`IM2612`/`IM0`/`IM主连` 自动归一）；查挂牌合约用 `query_futures(kind=contracts, symbol=品种如IM)`（合约清单走交易所官方挂牌表，DCE/GFEX 品种忽略 `trade_date`，返回当前挂牌）
 - **指数**：`000852`/`sh000300` 自动补交易所前缀走新浪；中证系列 `930xxx/950xxx` 自动走中证官网源（慢约 10 秒，无分钟）
 - **ETF**：`510300` 按首位自动补 `sh`/`sz` 前缀
-- **期权**：先 `query_options(kind=months/contracts, underlying=...)` 拿到期月份/合约代码，再 `kind=hist` 查日线；合约代码宽容格式（`IO2706-P-5600` 与 `io2706p5600` 等价）
+- **期权（境内）**：先 `query_options(kind=months/contracts, underlying=...)` 拿到期月份/合约代码，再 `kind=hist` 查日线；合约代码宽容格式（`IO2706-P-5600` 与 `io2706p5600` 等价）
+- **美股期权**：先 `query_us_options(kind=expiries, symbol=...)` 获取到期日，再 `query_us_options(kind=chain, symbol=..., expiry=..., option_type=all|call|put)` 查期权链
+- **美股分钟线 / 外盘期货与指数**：`query_yfinance` 传 `interval`（`1m/5m/15m/30m/60m/1h`）、`prepost=true` 或外盘代码（`^` 前缀、`=F`/`=X` 后缀）时自动路由至 Yahoo Finance
 
 城投/非上市发行人无上市股票，`resolve_stock_code` 返回空候选；其债券的 `issuer_finance` 返回引导性提示（免费层无财务，建议查 Wind/企业预警通）。
 
@@ -155,7 +157,8 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 ├── SKILL.md                        # Agent 执行手册
 ├── README.md                       # 项目介绍（本文档）
 ├── CHANGELOG.md                    # 里程碑变更记录
-├── pyproject.toml                  # Python 包配置与依赖
+├── pyproject.toml                  # Python 包配置与依赖（含主版本上界）
+├── uv.lock                         # uv 依赖锁文件（uv sync --locked 复现环境）
 ├── config.yaml                     # 可选配置文件
 ├── src/local_datasource/           # MCP server 源码
 │   ├── server.py                   # 服务入口：注册 tools、处理调用
@@ -166,7 +169,7 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 │   ├── assets/
 │   │   └── trading_rules.yaml      # 交易规则参数静态表（附录 B 调研，随包分发）
 │   └── providers/                  # 各数据源适配器
-│       ├── common.py               # 共享工具：日期过滤、分钟深度守卫、腾讯分钟路径
+│       ├── common.py               # 共享工具：日期过滤、分钟深度守卫、新浪分钟路径
 │       ├── stock.py                # A/HK/US 股票（日线/A股分钟）+ resolve_stock_code 名称反查
 │       ├── yahoo.py                # 美股/全球资产
 │       ├── worldbank.py            # 世界银行
@@ -194,7 +197,7 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 - Python >= 3.11.5
 - `mcp`：MCP 服务器框架
 - `akshare`：A股/港股/美股/ETF/债券/可转债 行情
-- `yfinance`：Yahoo Finance 备选接口
+- `yfinance`：美股/外盘分钟线、盘前盘后、外盘期货/指数/外汇及美股期权链接口
 - `wbgapi`：世界银行数据
 - `arxiv`：arXiv 论文搜索
 - `pandas`：数据处理
@@ -209,6 +212,10 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 ## 安装
 
 ```bash
+# 方式 A（推荐）：按 uv.lock 复现锁定环境
+uv sync --locked
+
+# 方式 B：标准 pip 可编辑安装
 pip install -e .
 ```
 
