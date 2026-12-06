@@ -73,14 +73,14 @@ def query_index(
         return format_csv_output(df, file_path)
 
     if series == "sina":
-        df = ak.stock_zh_index_daily(symbol=code)
+        df = ak.index_zh_daily_sina(symbol=code)
         if df.empty:
             raise ValueError(f"No daily data for index {symbol}")
         df = filter_by_date(df, start_date, end_date)
     else:  # csindex,慢源(约 10 秒)
         start = to_compact_date(start_date) if start_date else "19900101"
         end = to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d")
-        df = ak.stock_zh_index_hist_csindex(symbol=code, start_date=start, end_date=end)
+        df = ak.index_hist_csindex(symbol=code, start_date=start, end_date=end)
         if df.empty:
             raise ValueError(f"No daily data for index {symbol}")
 

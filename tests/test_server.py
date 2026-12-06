@@ -24,13 +24,13 @@ def _prop(schema: dict, key: str) -> dict:
 
 def test_tools_count_and_names():
     tools = _tools_by_name()
-    assert len(tools) == 16
+    assert len(tools) == 17
     assert set(tools) == {
         "query_stock", "query_yfinance", "query_worldbank", "query_arxiv",
         "query_bond", "query_convertible_bond", "resolve_stock_code",
         "query_futures", "query_index", "query_etf", "query_options",
-        "query_global_rates", "query_fx", "query_spot", "align_series",
-        "query_trading_rules",
+        "query_us_options", "query_global_rates", "query_fx", "query_spot",
+        "align_series", "query_trading_rules",
     }
 
 
@@ -70,6 +70,26 @@ def test_query_options_schema():
     schema = tools["query_options"].input_schema
     assert set(schema["properties"]["kind"]["enum"]) == {"months", "contracts", "hist"}
     assert set(schema["required"]) == {"kind", "file_path"}
+
+
+def test_query_us_options_schema():
+    tools = _tools_by_name()
+    schema = tools["query_us_options"].input_schema
+    assert set(schema["properties"]["kind"]["enum"]) == {"expiries", "chain"}
+    assert set(schema["properties"]["option_type"]["enum"]) == {"all", "call", "put"}
+    assert set(schema["required"]) == {"symbol", "kind", "file_path"}
+
+
+def test_query_yfinance_schema_interval_prepost():
+    tools = _tools_by_name()
+    schema = tools["query_yfinance"].input_schema
+    assert set(schema["properties"]["interval"]["enum"]) == {
+        "1m", "5m", "15m", "30m", "60m", "1h", "1d",
+    }
+    assert schema["properties"]["interval"]["default"] == "1d"
+    assert _prop(schema, "prepost")["type"] == "boolean"
+    assert schema["properties"]["prepost"]["default"] is False
+    assert set(schema["required"]) == {"ticker", "file_path"}
 
 
 def test_query_global_rates_and_fx_required():

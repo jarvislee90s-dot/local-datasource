@@ -40,7 +40,7 @@ def test_param_wrong_kind_raises(tmp_path):
 # ---------- mid(monkeypatch,不连网) ----------
 
 def _fake_boc_safe():
-    """currency_boc_safe 样例:26 列全字段(日期 + 25 币种,与真实表同构),值为"100 外币"口径。
+    """fx_central_parity_safe 样例:26 列全字段(日期 + 25 币种,与真实表同构),值为"100 外币"口径。
 
     早期年份多数币种本就无牌价 → 以 None 表示,产出 CSV 为空单元格(不 dropna)。
     """
@@ -57,7 +57,7 @@ def _fake_boc_safe():
 
 def test_mid_keeps_per100_unit_and_filters_columns(monkeypatch, tmp_path):
     """currency=usd,eur → 输出仅 date,usd,eur;数值保持 100 外币口径原样(870 不换算成 8.7)。"""
-    monkeypatch.setattr(fx.ak, "currency_boc_safe", _fake_boc_safe)
+    monkeypatch.setattr(fx.ak, "fx_central_parity_safe", _fake_boc_safe)
     file_path, summary = query_fx(
         kind="mid", file_path=str(tmp_path / "m.csv"), currency="usd,eur")
     assert "100 外币" in summary, "mid 的 summary 须注明 100 外币单位口径"
@@ -68,7 +68,7 @@ def test_mid_keeps_per100_unit_and_filters_columns(monkeypatch, tmp_path):
 
 def test_mid_no_currency_outputs_all_mapped_columns(monkeypatch, tmp_path):
     """缺省 currency → 输出日期 + 全部已映射币种列(映射表顺序),且按日期升序。"""
-    monkeypatch.setattr(fx.ak, "currency_boc_safe", _fake_boc_safe)
+    monkeypatch.setattr(fx.ak, "fx_central_parity_safe", _fake_boc_safe)
     file_path, summary = query_fx(kind="mid", file_path=str(tmp_path / "m.csv"))
     assert "100 外币" in summary
     out = pd.read_csv(file_path)
@@ -77,7 +77,7 @@ def test_mid_no_currency_outputs_all_mapped_columns(monkeypatch, tmp_path):
 
 
 def test_mid_case_insensitive_and_unknown_code_raises(monkeypatch, tmp_path):
-    monkeypatch.setattr(fx.ak, "currency_boc_safe", _fake_boc_safe)
+    monkeypatch.setattr(fx.ak, "fx_central_parity_safe", _fake_boc_safe)
     # 大小写不敏感 + 空白分隔
     file_path, _ = query_fx(kind="mid", file_path=str(tmp_path / "m.csv"), currency="USD jpy")
     assert list(pd.read_csv(file_path).columns) == ["date", "usd", "jpy"]
@@ -91,20 +91,20 @@ def test_mid_unmapped_column_drift_raises(monkeypatch, tmp_path):
     """上游新增未映射币种列 → 报可读漂移错误而非静默丢弃。"""
     drifted = _fake_boc_safe()
     drifted["新币种"] = [1.0, 1.0, 1.0]
-    monkeypatch.setattr(fx.ak, "currency_boc_safe", lambda: drifted)
+    monkeypatch.setattr(fx.ak, "fx_central_parity_safe", lambda: drifted)
     with pytest.raises(ValueError, match="未映射币种列"):
         query_fx(kind="mid", file_path=str(tmp_path / "x.csv"))
 
 
 def test_mid_column_missing_drift_raises(monkeypatch, tmp_path):
     drifted = _fake_boc_safe().drop(columns=["美元"])
-    monkeypatch.setattr(fx.ak, "currency_boc_safe", lambda: drifted)
+    monkeypatch.setattr(fx.ak, "fx_central_parity_safe", lambda: drifted)
     with pytest.raises(ValueError, match="列名不受支持"):
         query_fx(kind="mid", file_path=str(tmp_path / "x.csv"), currency="usd")
 
 
 def test_mid_date_filter(monkeypatch, tmp_path):
-    monkeypatch.setattr(fx.ak, "currency_boc_safe", _fake_boc_safe)
+    monkeypatch.setattr(fx.ak, "fx_central_parity_safe", _fake_boc_safe)
     file_path, _ = query_fx(
         kind="mid", file_path=str(tmp_path / "m.csv"),
         start_date="1994-01-03", end_date="1994-01-03")
@@ -144,7 +144,7 @@ def test_bochina_passes_compact_dates_and_maps_columns(monkeypatch, tmp_path):
         called.update(kwargs)
         return _fake_boc_sina(**kwargs)
 
-    monkeypatch.setattr(fx.ak, "currency_boc_sina", fake_sina)
+    monkeypatch.setattr(fx.ak, "fx_boc_rate_sina", fake_sina)
     file_path, _ = query_fx(
         kind="bochina", file_path=str(tmp_path / "b.csv"), symbol="美元",
         start_date="2022-12-06", end_date="2022-12-07")
@@ -157,14 +157,14 @@ def test_bochina_passes_compact_dates_and_maps_columns(monkeypatch, tmp_path):
 
 def test_bochina_column_drift_raises(monkeypatch, tmp_path):
     drifted = _fake_boc_sina().rename(columns={"央行中间价": "中间价"})
-    monkeypatch.setattr(fx.ak, "currency_boc_sina", lambda **kwargs: drifted)
+    monkeypatch.setattr(fx.ak, "fx_boc_rate_sina", lambda **kwargs: drifted)
     with pytest.raises(ValueError, match="列名不受支持"):
         query_fx(kind="bochina", file_path=str(tmp_path / "x.csv"), symbol="美元",
                  start_date="2022-12-06", end_date="2022-12-07")
 
 
 def test_bochina_empty_result_raises(monkeypatch, tmp_path):
-    monkeypatch.setattr(fx.ak, "currency_boc_sina", lambda **kwargs: pd.DataFrame())
+    monkeypatch.setattr(fx.ak, "fx_boc_rate_sina", lambda **kwargs: pd.DataFrame())
     with pytest.raises(ValueError, match="空数据"):
         query_fx(kind="bochina", file_path=str(tmp_path / "x.csv"), symbol="美元",
                  start_date="1990-01-01", end_date="1990-01-31")
@@ -172,7 +172,7 @@ def test_bochina_empty_result_raises(monkeypatch, tmp_path):
 
 def test_bochina_empty_after_date_filter_raises(monkeypatch, tmp_path):
     """上游返回的行全部落在请求区间之外 → 报"区间无数据"而非写出空表 CSV。"""
-    monkeypatch.setattr(fx.ak, "currency_boc_sina", lambda **kwargs: _fake_boc_sina())
+    monkeypatch.setattr(fx.ak, "fx_boc_rate_sina", lambda **kwargs: _fake_boc_sina())
     with pytest.raises(ValueError, match="区间无数据"):
         query_fx(kind="bochina", file_path=str(tmp_path / "x.csv"), symbol="美元",
                  start_date="2023-01-01", end_date="2023-01-31")

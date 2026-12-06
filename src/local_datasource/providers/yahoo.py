@@ -1,7 +1,8 @@
 """Yahoo Finance 风格的美股/全球资产数据 provider。
 
 默认使用 akshare 的美股日线接口（免 key、在当前网络更稳定）；
-设置 ``use_yfinance=True`` 可回退到 yfinance。
+设置 ``use_yfinance=True``、请求分钟线/盘前盘后，或标的是外盘期货/指数/外汇
+（``GC=F``、``EURUSD=X``、``^GSPC`` 等）时自动走 yfinance。
 """
 from __future__ import annotations
 
@@ -13,9 +14,16 @@ import pandas as pd
 import yfinance as yf
 
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.common import CoverageError, guard_minute_depth
 
 
 Period = Literal["1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "max"]
+Interval = Literal["1m", "5m", "15m", "30m", "60m", "1h", "1d"]
+
+_VALID_INTERVALS = ("1m", "5m", "15m", "30m", "60m", "1h", "1d")
+
+# yfinance 免费层分钟线深度窗口（天）：1m 约 7 天，5/15/30m 约 60 天，60m/1h 约 730 天
+_MINUTE_WINDOW_DAYS = {"1m": 7, "5m": 60, "15m": 60, "30m": 60, "60m": 730, "1h": 730}
 
 # period 到近似天数的映射，用于 akshare 默认路径的日期过滤
 _PERIOD_DAYS = {
@@ -42,32 +50,87 @@ def _period_to_dates(period: Period, end_date: datetime | None = None) -> tuple[
 
 def _query_akshare(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
     """通过 akshare 获取美股日线数据并按日期过滤。"""
-    df = ak.stock_us_daily(symbol=ticker.upper())
+    df = ak.stock_us_hist_sina(symbol=ticker.upper())
     df = df[(df["date"] >= start_date) & (df["date"] <= end_date)].copy()
     if df.empty:
         raise ValueError(f"No akshare data for {ticker}")
     return df
 
 
-def _query_yfinance(ticker: str, period: Period, start_date: str | None, end_date: str | None) -> pd.DataFrame:
-    """通过 yfinance 下载数据。"""
-    kwargs: dict = {"progress": False}
+def _normalize_ticker(ticker: str) -> str:
+    """单标的校验：空值、含空白或逗号（多标的）时报错，返回 strip 后的 ticker。"""
+    text = str(ticker or "").strip()
+    if not text or any(ch.isspace() for ch in text) or "," in text:
+        raise ValueError("query_yfinance 仅支持单个 ticker（不支持空值、空白分隔或逗号分隔的多标的）")
+    return text
+
+
+def _needs_yfinance(ticker: str, use_yfinance: bool, interval: Interval, prepost: bool) -> bool:
+    """自动路由判定：显式要求、分钟线、盘前盘后，或外盘期货/外汇/指数代码。
+
+    外盘特征按大小写不敏感匹配：Yahoo 期货后缀 ``=F``、外汇后缀 ``=X``、
+    指数前缀 ``^``（如 ``GC=F``/``EURUSD=X``/``^GSPC``）；后缀必须位于末尾。
+    """
+    if use_yfinance or interval != "1d" or prepost:
+        return True
+    upper = str(ticker or "").strip().upper()
+    return upper.startswith("^") or upper.endswith(("=F", "=X"))
+
+
+def _query_yfinance(
+    ticker: str,
+    period: Period,
+    start_date: str | None,
+    end_date: str | None,
+    interval: Interval = "1d",
+    prepost: bool = False,
+) -> pd.DataFrame:
+    """通过 yfinance 下载数据（日线/分钟线、可选盘前盘后），空表交上层判定。
+
+    yfinance 的 ``end`` 为排他区间：显式传起止日期时补一天下载，再按
+    ``[start_date, end_date]`` 闭区间裁回，保证单日查询能拿到当天数据。
+    """
+    kwargs: dict = {"progress": False, "interval": interval, "prepost": prepost}
     if start_date and end_date:
         kwargs["start"] = start_date
-        kwargs["end"] = end_date
+        # yfinance 的 end 为排他区间：补一天下载，再按 [start, end] 闭区间裁回
+        end_exclusive = datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
+        kwargs["end"] = end_exclusive.strftime("%Y-%m-%d")
     else:
         kwargs["period"] = period
 
     df = yf.download(ticker.upper(), **kwargs)
-    if df.empty:
-        raise ValueError(f"No yfinance data for {ticker}")
+    if df is None:
+        return pd.DataFrame()
 
-    # 某些版本的 yfinance 返回多层列索引，需要展平
+    # yfinance 单标的也返回 (Field, Ticker) 两层列索引：取字段层（Close 而非 Close AAPL）
     if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [" ".join(col).strip() for col in df.columns.values]
+        df.columns = df.columns.get_level_values(0)
 
     df = df.reset_index()
+    # 时间索引列名随粒度变化（Date/Datetime/无名 index），大小写无关归一为 date/datetime
+    time_col = "date" if interval == "1d" else "datetime"
+    if len(df.columns) and str(df.columns[0]).lower() in ("date", "datetime", "index"):
+        df = df.rename(columns={df.columns[0]: time_col})
+    # 排他 end 多补的那一天（及越界行）按闭区间裁掉
+    if start_date and end_date and not df.empty and time_col in df.columns:
+        days = pd.to_datetime(df[time_col]).dt.strftime("%Y-%m-%d")
+        df = df[(days >= start_date) & (days <= end_date)].copy()
     return df
+
+
+def _raise_empty_yfinance(ticker: str, start_date: str | None, interval: Interval) -> None:
+    """空结果：分钟线先判定是否超出 yfinance 免费深度窗口，给覆盖范围与补数指引。"""
+    if interval != "1d" and start_date:
+        window = _MINUTE_WINDOW_DAYS[interval]
+        window_start = (datetime.now() - timedelta(days=window)).strftime("%Y-%m-%d")
+        if start_date < window_start:
+            raise CoverageError(
+                f"{interval} 分钟数据 Yahoo Finance 免费深度仅约 {window} 天"
+                f"（{window_start} 至今天），请求起点 {start_date} 更早；"
+                f"请收窄起止日期、改用日线，或从 Wind/终端导出 Excel 提供补数"
+            )
+    raise ValueError(f"No yfinance data for {ticker}")
 
 
 def query_yfinance(
@@ -77,23 +140,58 @@ def query_yfinance(
     start_date: str | None = None,
     end_date: str | None = None,
     use_yfinance: bool = False,
+    interval: Interval = "1d",
+    prepost: bool = False,
 ) -> tuple[str, str]:
     """查询美股/全球资产历史价格并输出 CSV。
 
     参数:
-        ticker: 资产代码
+        ticker: 资产代码（美股/ETF/外盘期货 ``GC=F``/外汇 ``EURUSD=X``/指数 ``^GSPC``）
         period: 时间跨度
         file_path: 输出 CSV 路径
         start_date / end_date: 可选的显式日期范围
         use_yfinance: 是否使用 yfinance，默认 False（使用 akshare）
+        interval: K 线粒度，默认 1d；分钟粒度（1m/5m/15m/30m/60m/1h）自动走 yfinance
+        prepost: 是否包含盘前盘后时段（仅 yfinance），默认 False；True 时自动走 yfinance
     """
+    if interval not in _VALID_INTERVALS:
+        raise ValueError(f"Unsupported interval: {interval}, use one of {list(_VALID_INTERVALS)}")
+    ticker = _normalize_ticker(ticker)
+
+    if bool(start_date) != bool(end_date):
+        raise ValueError("start_date 与 end_date 需成对提供")
+    if start_date and end_date and start_date > end_date:
+        raise ValueError("start_date 不能晚于 end_date")
+
+    if interval != "1d" and not start_date:
+        # 分钟线未显式给日期时 period 决定默认区间：超出免费深度直接报错，不去撞空表
+        window = _MINUTE_WINDOW_DAYS[interval]
+        period_days = _PERIOD_DAYS.get(period, 365)
+        if period_days > window:
+            raise CoverageError(
+                f"{interval} 分钟数据 Yahoo Finance 免费深度仅约 {window} 天，"
+                f"period={period}（约 {period_days} 天）超出该窗口；"
+                f"请提供成对的 start_date/end_date 收窄区间、改用日线，"
+                f"或从 Wind/终端导出 Excel 提供补数"
+            )
+
     if start_date and end_date:
         s, e = start_date, end_date
     else:
         s, e = _period_to_dates(period)
 
-    if use_yfinance:
-        df = _query_yfinance(ticker, period, start_date, end_date)
+    if _needs_yfinance(ticker, use_yfinance, interval, prepost):
+        df = _query_yfinance(ticker, period, start_date, end_date, interval, prepost)
+        if df.empty:
+            _raise_empty_yfinance(ticker, start_date, interval)
+        if interval != "1d" and start_date and "datetime" in df.columns:
+            window = _MINUTE_WINDOW_DAYS[interval]
+            window_start = (datetime.now() - timedelta(days=window)).strftime("%Y-%m-%d")
+            earliest = pd.to_datetime(df["datetime"]).min().strftime("%Y-%m-%d")
+            # 仅当请求起点同时早于免费窗口与数据实际最早时间戳时才报错：
+            # 起点在窗口内但早于 earliest（周末/休市）属正常，不误报 CoverageError。
+            if start_date < window_start and start_date < earliest:
+                guard_minute_depth(df, start_date, dt_col="datetime", source="Yahoo Finance")
     else:
         try:
             df = _query_akshare(ticker, s, e)

@@ -39,8 +39,8 @@ def _normalize_cb_code(code: str) -> str:
 
 
 def _query_overview(keyword: str | None = None) -> pd.DataFrame:
-    """可转债一览(bond_zh_cov),含转股溢价率/评级/规模。可选关键字过滤。"""
-    df = ak.bond_zh_cov()
+    """可转债一览(bond_cb_list_em),含转股溢价率/评级/规模。可选关键字过滤。"""
+    df = ak.bond_cb_list_em()
     if df.empty:
         raise ValueError("No convertible bond overview data")
     if keyword:
@@ -54,39 +54,39 @@ def _query_overview(keyword: str | None = None) -> pd.DataFrame:
 
 
 def _query_terms() -> pd.DataFrame:
-    """可转债条款信息:集思录强赎状态 + 剩余期限/到期税前收益。
+    """可转债条款信息:集思录可转债强赎表(含强赎条款/强赎状态/到期日/最后交易日)。
 
-    合并 bond_cb_redeem_jsl()(强赎/回售/下修)与 bond_cb_summary()(剩余期限/到期收益)。
-    若 bond_cb_summary 不可用则仅返回强赎表。
+    akshare 1.20.74 已无全市场条款汇总接口(旧代码引用的 bond_cb_summary 从未
+    存在,一直走 except 回退);单个转债的概况接口 bond_cb_summary_sina 需要逐只
+    传 symbol,无法与全市场强赎表按代码合并,故 terms 仅返回集思录强赎表,
+    不含回售/下修/剩余期限字段。
     """
     redeem = ak.bond_cb_redeem_jsl()
     if redeem is None or redeem.empty:
         raise ValueError("No CB redeem data from jsl")
-    try:
-        summary = ak.bond_cb_summary()
-        if summary is not None and not summary.empty:
-            return redeem.merge(summary, on="债券代码", how="left")
-    except Exception:
-        pass
     return redeem
 
 
 def _query_history(symbol: str, start_date: str, end_date: str, period: str) -> pd.DataFrame:
     """可转债历史K线。
 
-    period=daily → bond_zh_hs_cov_daily(日K)
-    period=min  → bond_zh_hs_cov_min(分钟K)
+    period=daily → bond_cb_daily_sina(日K)
+    period=min  → bond_cb_hist_min_em(分钟K)
     """
     code = _normalize_cb_code(symbol)
     if period == "daily":
-        df = ak.bond_zh_hs_cov_daily(symbol=code)
+        df = ak.bond_cb_daily_sina(symbol=code)
         if df.empty:
             raise ValueError(f"No daily history for {symbol}")
         df = df.copy()
         df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
         return df[(df["date"] >= start_date) & (df["date"] <= end_date)].copy()
     elif period == "min":
-        df = ak.bond_zh_hs_cov_min(symbol=code)
+        df = ak.bond_cb_hist_min_em(
+            symbol=code,
+            start_date=f"{start_date} 00:00:00",
+            end_date=f"{end_date} 23:59:59",
+        )
         if df.empty:
             raise ValueError(f"No minute history for {symbol}")
         return df
@@ -97,7 +97,7 @@ def _query_history(symbol: str, start_date: str, end_date: str, period: str) -> 
 def _resolve_stock_code_from_cb(bond_code: str) -> tuple[str, str] | None:
     """从可转债代码解析出正股代码与发行人名称。
 
-    通过 bond_zh_cov() 全表过滤出对应正股代码。
+    通过 bond_cb_list_em() 全表过滤出对应正股代码。
     返回 (正股代码, 发行人名称) 或 None(非上市发行人/未找到)。
 
     注意:bond_code 若不是转债代码(如企业债/城投债 2180495.IB),
@@ -109,7 +109,7 @@ def _resolve_stock_code_from_cb(bond_code: str) -> tuple[str, str] | None:
         # 非转债代码(如企业债/银行间债)无法解析正股 → 视为非上市发行人
         return None
     plain_code = re.sub(r"^(sh|sz)", "", code)
-    df = ak.bond_zh_cov()
+    df = ak.bond_cb_list_em()
     if df.empty:
         return None
     row = df[df["债券代码"].astype(str) == plain_code]
@@ -148,7 +148,7 @@ def _query_issuer_finance(
                 sc = f"sh{sc}" if sc.startswith("6") else f"sz{sc}"
             else:
                 raise ValueError(f"Invalid stock_code: {stock_code}")
-        df = ak.stock_financial_report_sina(stock=sc, symbol=report_type)
+        df = ak.stock_financial_report_sina(symbol=sc, indicator=report_type)
         if df.empty:
             raise ValueError(f"No financial data for stock {stock_code}")
         return df
@@ -156,7 +156,7 @@ def _query_issuer_finance(
     if resolved is None:
         return _build_nonlisted_hint(bond_code or "未知发行人")
     stock_code_resolved, issuer_name = resolved
-    df = ak.stock_financial_report_sina(stock=stock_code_resolved, symbol=report_type)
+    df = ak.stock_financial_report_sina(symbol=stock_code_resolved, indicator=report_type)
     if df.empty:
         return _build_nonlisted_hint(issuer_name)
     return df

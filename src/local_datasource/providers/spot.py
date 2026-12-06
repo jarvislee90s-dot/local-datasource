@@ -126,7 +126,9 @@ def _query_sy(symbols: list[str] | None, start_date: str | None, end_date: str |
             f"单次最多查询 1 年(365 天),请缩小范围后分次查询"
         )
     symbols = _normalize_sy_symbols(symbols)
-    df = ak.futures_spot_price_daily(start_day=start_date, end_day=end_date, vars_list=symbols)
+    df = ak.futures_spot_price_daily(
+        start_date=start_date, end_date=end_date, symbols=",".join(symbols)
+    )
     if df is None or df.empty:
         raise ValueError(
             f"生意社现货(futures_spot_price_daily, symbols={symbols})"
