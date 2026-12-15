@@ -54,6 +54,8 @@ _CM_RATE_LIMIT_BACKOFF = 240  # 421 后静默退避(秒),退避后重试一次�
 _CM_SESSION = requests.Session()
 _CM_SESSION.headers.update(_CM_HEADERS)
 _CM_LAST_REQUEST_AT = 0.0
+_CM_CACHE_TTL_SECONDS = 600.0
+_CM_CACHE: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
 
 
 class _CmRateLimited(Exception):
@@ -167,6 +169,13 @@ def _bond_info_cm_direct(bond_code: str = "", bond_issue: str = "") -> pd.DataFr
     仍限流则中止剩余请求并如实提示。
     """
     codes = _cm_bond_type_codes()
+    cache_key = (bond_code, bond_issue)
+    cached = _CM_CACHE.get(cache_key)
+    if cached is not None:
+        ts, cached_df = cached
+        if (time.monotonic() - ts) < _CM_CACHE_TTL_SECONDS:
+            return cached_df.copy()
+
     failures: list[str] = []
     collected: list[dict] = []
     rate_limited = False
@@ -194,7 +203,9 @@ def _bond_info_cm_direct(bond_code: str = "", bond_issue: str = "") -> pd.DataFr
         return pd.DataFrame(columns=_CM_OUTPUT_COLUMNS)
     df = pd.DataFrame(collected).rename(columns=_CM_COLUMN_MAP)
     df = df.drop_duplicates(subset=["查询代码", "债券代码", "债券简称"])
-    return df[_CM_OUTPUT_COLUMNS]
+    result = df[_CM_OUTPUT_COLUMNS]
+    _CM_CACHE[cache_key] = (time.monotonic(), result.copy())
+    return result
 
 
 def _normalize_bond_code(code: str) -> str:

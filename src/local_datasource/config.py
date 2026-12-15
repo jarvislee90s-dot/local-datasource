@@ -37,19 +37,28 @@ class CacheConfig:
 
 
 @dataclass
+class OutputConfig:
+    """默认输出目录配置（当轻量工具未显式传入 file_path 时使用）。"""
+    default_dir: str = "./output"
+
+
+@dataclass
 class Config:
     """全局配置对象。"""
     providers: ProvidersConfig = field(default_factory=ProvidersConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
+    output: OutputConfig = field(default_factory=OutputConfig)
 
 
 def _merge_defaults(data: dict[str, Any]) -> Config:
     """用用户配置覆盖默认值，返回完整的 Config 对象。"""
     yahoo = YahooConfig(**data.get("providers", {}).get("yahoo", {}))
     cache = CacheConfig(**(data.get("cache") or {}))
+    output = OutputConfig(**(data.get("output") or {}))
     return Config(
         providers=ProvidersConfig(yahoo=yahoo),
         cache=cache,
+        output=output,
     )
 
 
@@ -57,16 +66,20 @@ def load_config(path: str | None = None) -> Config:
     """加载配置文件。
 
     参数:
-        path: 配置文件路径。为 None 时依次尝试 ``config.yaml``、
-              环境变量 ``LOCAL_DATASOURCE_CONFIG``；都找不到则返回默认配置。
+        path: 配置文件路径。为 None 时依次尝试 ``./config.yaml``、
+              环境变量 ``LOCAL_DATASOURCE_CONFIG``、
+              ``~/.config/local-datasource/config.yaml``；都找不到则返回默认配置。
     """
     if path is None:
-        candidate = Path("config.yaml")
-        if candidate.exists():
-            path = str(candidate)
-        else:
-            env_path = os.environ.get("LOCAL_DATASOURCE_CONFIG")
-            path = env_path
+        candidates = [
+            Path("config.yaml"),
+            Path(os.environ["LOCAL_DATASOURCE_CONFIG"]) if os.environ.get("LOCAL_DATASOURCE_CONFIG") else None,
+            Path.home() / ".config" / "local-datasource" / "config.yaml",
+        ]
+        for candidate in candidates:
+            if candidate is not None and candidate.exists():
+                path = str(candidate)
+                break
 
     if not path or not Path(path).exists():
         return _merge_defaults({})

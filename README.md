@@ -93,27 +93,27 @@ uv run local-datasource     # 或使用 uv 环境
 
 ---
 
-## 覆盖范围
+## 数据范围与深度一览
 
-| 数据类型 | 工具 | 底层接口 | 是否需 API Key |
-|---|---|---|---|
-| A股（日线含换手率/流通股本/成交额，分钟）/ 港股 / 美股 历史行情 | `query_stock` | `akshare` | 否 |
-| 美股 / 美股 ETF / 全球资产（日线/分钟、盘前盘后、外盘期货与指数） | `query_yfinance` | `akshare`（默认）/ `yfinance`（分钟、盘前盘后与 `=F`/`=X` 后缀或 `^` 前缀自动路由） | 否 |
-| 世界银行宏观指标 | `query_worldbank` | `wbgapi` | 否 |
-| arXiv 学术论文 | `query_arxiv` | `arxiv` | 否 |
-| 中国境内债券（国债收益率曲线/信用债发行信息/交易所行情） | `query_bond` | `akshare` | 否 |
-| 可转债（一览/条款/历史K线/发行人财务） | `query_convertible_bond` | `akshare` | 否 |
-| 股票名称（简称/全称）→ 代码候选 | `resolve_stock_code` | 新浪 suggest API / `akshare` | 否 |
-| 国内期货（单合约/主连行情、合约清单） | `query_futures` | `akshare`（新浪/交易所官方） | 否 |
-| 国内指数（沪深/中证系列，日线/分钟） | `query_index` | `akshare`（新浪/腾讯/中证官网） | 否 |
-| A股场内 ETF（日线/分钟） | `query_etf` | `akshare`（新浪/腾讯） | 否 |
-| 期权（ETF期权/股指期权：月份/清单/日线） | `query_options` | `akshare`（新浪/上交所/CFFEX） | 否 |
-| 美股期权（到期日清单/单到期日期权链 calls/puts） | `query_us_options` | `yfinance` | 否 |
-| 美债收益率/美联储 EFFR/美元指数/VIX（全球利率与波动率） | `query_global_rates` | 东财数据中心 / 新浪 / 纽约联储 / CBOE / yfinance（回退） | 否 |
-| 汇率（官方中间价/中行牌价/离岸 USDCNH/主要货币对） | `query_fx` | 外汇局 / 新浪 / yfinance | 否 |
-| 商品现货（上金所贵金属/生意社大宗含基差） | `query_spot` | `akshare`（上金所/生意社 100ppi） | 否 |
-| 多序列对齐合并（宽表/重采样，纯本地） | `align_series` | 本地 `pandas` 计算（不联网） | 否 |
-| 交易规则参数（税费/涨跌幅/保证金/T+1 等，按生效区间） | `query_trading_rules` | 包内静态表（附录 B 调研） | 否 |
+| 数据类型 | 工具 | 底层接口 | 支持频率 | 历史深度 / 起始时间 | 关键限制与耗时 |
+|---|---|---|---|---|---|
+| A股 / 港股 / 美股 | `query_stock` | `akshare` | 日线（A/HK/US）+ 分钟（仅A股 1/5/15/30/60m） | A/HK/US 日线全历史（A股含换手率/流通股本/成交额）；A股分钟约 **8 个交易日** | 无需 API Key；分钟超覆盖会明确报错并提示补数 |
+| 美股 / 美股 ETF / 全球资产 | `query_yfinance` | `akshare`（默认）/ `yfinance`（分钟、盘前盘后与 `=F`/`=X`/`^` 自动路由） | 日线 + 分钟（含盘前盘后） | 日线按 `period`（`1d`~`max`）或起止日期；分钟受 Yahoo 免费窗口限制 | Yahoo 易限流，日线默认走 `akshare`；分钟超限抛 `CoverageError` |
+| 世界银行宏观指标 | `query_worldbank` | `wbgapi` | 年频 | 依指标而定（通常 1960 至今） | 需已知指标代码（如 GDP `NY.GDP.MKTP.CD`） |
+| arXiv 学术论文 | `query_arxiv` | `arxiv` | 按检索排序 | 全库 | 返回标题、作者、摘要、PDF 链接 |
+| 中国境内债券 | `query_bond` | `akshare` / 中国货币网直连 | 日频 / 发行静态 | 国债收益率、交易所行情按区间；`issue_info` 全量检索 | `issue_info` 单次约 **75s**（同会话 10 分钟内复用防抖缓存）；无中债估值 YTM |
+| 可转债 | `query_convertible_bond` | `akshare` / 集思录 | 一览/条款静态 + 日/分钟 K线 + 财务三表 | 日线全历史；分钟受免费源限制 | 城投/非上市发行人财务返回引导提示 |
+| 股票名称 → 代码 | `resolve_stock_code` | 新浪 suggest / `akshare` | 实时静态 | — | 支持简称与公司全称；支持省略 `file_path` |
+| 国内期货 | `query_futures` | `akshare`（新浪/交易所） | 日线 + 分钟（1/5/15/30/60m）+ 挂牌清单 | 单合约/主连日线全历史（主连 83 品种自 2005-01-04 或上市日，IF0 自 2017-01-17）；分钟约 **4 个交易日** | 分钟超覆盖报错并提示补数 |
+| 国内指数 | `query_index` | `akshare`（新浪/腾讯/中证官网） | 日线 + 分钟（仅沪深） | 沪深日线 2014 起、分钟约 8 交易日；中证 `930/950` 系列日线全历史 | 中证官网源慢约 **10s** 且无分钟 |
+| A股场内 ETF | `query_etf` | `akshare`（新浪/腾讯） | 日线 + 分钟 | 日线约 2012 起；分钟约 **8 个交易日** | 日线**无复权**（原始价） |
+| 国内期权 | `query_options` | `akshare`（新浪/上交所/CFFEX） | 仅日线 + 月份/合约清单 | 合约挂牌期内日线 | 先查月份/合约再查日线；`file_path` 可省略 |
+| 美股期权 | `query_us_options` | `yfinance` | 到期日清单 / 单到期日期权链（calls/puts） | 当前在市合约 | 先 `kind=expiries` 再 `kind=chain` |
+| 全球利率与波动率 | `query_global_rates` | 东财/新浪/纽约联储/CBOE/Yahoo | 日频 | 美债长端 1990 起、短端近 1000 交易日；EFFR 2000-07 起；VIX 1990 起 | 免 API Key；美元指数东财失败自动回退 Yahoo |
+| 汇率 | `query_fx` | 外汇局/新浪/Yahoo | 日频 / 牌价分页 | 央行中间价 1994 起（25 币种）；中行牌价约 2012 起 | `mid` 单位为 **100 外币 = X 人民币**；`bochina` 起止必填且较慢 |
+| 商品现货 | `query_spot` | `akshare`（上金所/生意社） | 日频 | 上金所 2016-12 起（约 10 年）；生意社按区间 | `sy` 含基差，单次区间最长 **1 年**且逐日抓取较慢 |
+| 多序列对齐合并 | `align_series` | 本地 `pandas` | 日频 / 周重采样 / 月重采样 | 取决于输入 CSV | 纯本地计算不联网；周/月取期末最后一个实际交易日 |
+| 交易规则参数表 | `query_trading_rules` | 包内静态 YAML | 按 `as_of` 生效区间 | 覆盖历史调档至现行规则（157 行） | 纯本地不联网；`commodity_futures` 返回引导行；`file_path` 可省略 |
 
 ---
 
@@ -186,8 +186,11 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 │       ├── spot.py                 # 现货（上金所贵金属/生意社大宗含基差）
 │       ├── align.py                # 多序列对齐合并（宽表/重采样，纯本地）
 │       └── rules.py                # 交易规则参数表（按 as_of 取生效值，纯本地）
-└── demos/                          # 示例脚本
-    └── mcp_query_demo.py           # 多资产查询 + 归一化走势图
+├── samples/                        # 产物样板包（生图/制表/HTML 看板脚本与输出）
+│   ├── README.md
+│   ├── generate_samples.py
+│   └── outputs/                    # 统一存放 CSV/PNG/HTML 样板产物
+└── tests/                          # 离线单测、契约回归与联网冒烟测试
 ```
 
 ---
@@ -205,7 +208,7 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 - `requests`：新浪 suggest API（股票名称反查）
 
 可选：
-- `matplotlib`：运行 `demos/mcp_query_demo.py` 绘图
+- `matplotlib`：运行 `samples/generate_samples.py` 绘图
 
 ---
 
@@ -288,55 +291,119 @@ datasource-cache/
 
 ---
 
-## Agent 配置示例
+## 配置说明
 
-任何支持 MCP 的 Agent 都可以通过 `command` 方式调用本服务。
+### 1. MCP 服务配置（Claude Code / Codex / Cursor / OpenCode）
 
-### Claude Code
-
-`claude_mcp_settings.json`：
+在对应客户端的 MCP 配置文件（如 `claude_mcp_settings.json`、`.codex/config.json`）中添加：
 
 ```json
 {
   "mcpServers": {
     "local-datasource": {
-      "command": "local-datasource"
+      "command": "local-datasource",
+      "env": {
+        "LOCAL_DATASOURCE_CONFIG": "/path/to/local-datasource/config.yaml"
+      }
     }
   }
 }
 ```
 
-### Codex
+> 若客户端启动时未继承虚拟环境 `PATH`，可将 `"command"` 改为 `python`（或虚拟环境内的 Python 绝对路径），并加 `"args": ["-m", "local_datasource.server"]`。建议在 `env` 中绑定 `LOCAL_DATASOURCE_CONFIG`，避免因客户端工作目录不在仓库根目录而找不到 `config.yaml`。
 
-`.codex/config.json`：
+### 2. Skill 接入（激活自然语言参数映射）
 
-```json
-{
-  "mcpServers": {
-    "local-datasource": {
-      "command": "local-datasource"
-    }
-  }
-}
-```
+将仓库根目录的 `SKILL.md` 放入你的 Agent 的 Skills 目录（例如 `~/.claude/skills/local-datasource/SKILL.md` 或对应工具的 skill 路径）。接入后，Agent 会自动按照手册把你的自然语言（公司全称、相对时间、复权口径、对齐绘图需求）准确转换为 MCP 工具参数。
 
-### Cursor / Windsurf / OpenCode
+### 3. `config.yaml` 配置项与查找顺序
 
-在对应 MCP 配置中添加：
+服务启动时按以下优先级查找配置文件（找不到则回退内置默认值）：
+1. 当前工作目录下的 `./config.yaml`
+2. 环境变量 `LOCAL_DATASOURCE_CONFIG` 指定的路径
+3. 用户配置目录 `~/.config/local-datasource/config.yaml`
 
-```json
-{
-  "mcpServers": {
-    "local-datasource": {
-      "command": "local-datasource"
-    }
-  }
-}
+```yaml
+providers:
+  yahoo:
+    # 默认使用 akshare（免 key）。设为 true 则默认使用 yfinance。
+    use_yfinance: false
+
+# 轻量查询（未显式传入 file_path 时）的默认输出目录，默认 ./output
+# output:
+#   default_dir: ./output
+
+# 下载缓存目录（仅 download CLI 使用；MCP 查询工具不读写缓存）。
+# cache:
+#   data_dir: ./datasource-cache
 ```
 
 ---
 
-## 调用数据案例
+## 自然语言提示词用例与产物样板
+
+你不需要手写 JSON 参数——只要接入了本 MCP 服务与 `SKILL.md`，就可以直接用自然语言向 Agent 下达指令，既可以只提取原始 CSV，也可以要求进一步加工成**统计摘要表、对比图或交互式 HTML 看板**。
+
+### 前置参数对照表：自然语言如何传参
+
+#### 1. 通用参数（多数资产共享）
+
+| 参数维度 | 自然语言常见表达示例 | 映射到的底层参数 | 说明 |
+|---|---|---|---|
+| **标的 / 代码** | 「贵州茅台酒股份有限公司」「600519」「IM主连」「成都东方广益」 | `ticker` / `symbol` / `keyword` / `bond_issue` | 名称会自动先归一化为代码 |
+| **时间范围** | 「去年以来」「2025-01-01 到今天」「最近 3 个交易日」 | `start_date` / `end_date`（或 `period`） | Agent 会自动换算为 `YYYY-MM-DD` |
+| **频率 / 粒度** | 「日线」「5分钟线」「周频重采样」 | `period`（`daily`/`min`）、`freq`（`1/5/15/30/60`）、`resample` | 分钟线注意 4~8 交易日覆盖上限 |
+| **保存路径** | 「保存到 `data/moutai.csv`」（或不指定） | `file_path` | 轻量查询可完全省略；其余由 Agent 自动命名落盘 |
+
+#### 2. 资产特有参数（按品类区分）
+
+| 资产 / 工具 | 特有参数维度 | 自然语言常见表达示例 | 映射参数与取值 |
+|---|---|---|---|
+| **股票** (`query_stock`) | 复权方式 | 「前复权」「后复权」「不复权/原始价」 | `adjust`: `qfq`（默认）/ `hfq` / `none` |
+| **美债** (`query_global_rates`) | 期限 | 「10年期美债」「全部关键期限」 | `kind="us_treasury"`, `tenure`: `10y` / `all` / `2y` / `3m` 等 |
+| **信用债** (`query_bond`) | 查法二选一 | 「查 `2180495.IB`」vs「查成都东方广益最新一只债」 | `bond_code` 与 `bond_issue` 互斥 |
+| **可转债** (`query_convertible_bond`) | 视图与报表 | 「强赎回售条款」「正股利润表」 | `kind`: `overview`/`terms`/`history`/`issuer_finance`, `report_type` |
+| **汇率** (`query_fx`) | 牌价口径与币种 | 「央行美元中间价」「中行港币牌价」「离岸人民币」 | `kind`: `mid`(`currency`) / `bochina`(`symbol`) / `usdcnh` / `cross`(`pair`) |
+| **现货** (`query_spot`) | 品种与基差 | 「上金所 Au99.99」「生意社铜(CU)现货和基差」 | `kind`: `sge`(`symbol`) / `sy`(`symbols` + 起止日期) |
+| **对齐合并** (`align_series`) | 拼接与填充 | 「取交集」「外连接并前向填充」「按周对齐」 | `align`: `inner`/`outer`, `fill`: `ffill`/`none`, `resample`: `week`/`month` |
+| **交易规则** (`query_trading_rules`) | 历史生效时点 | 「2021年6月1日 A股印花税」 | `market="a"`, `as_of="2021-06-01"`, `parameter="印花税"` |
+
+---
+
+### 多维度自然语言提示词实例（可直接复制替换）
+
+| 维度 | 提示词实例（直接发给 Agent） | 触发链路与参数映射 | 产出物 |
+|---|---|---|---|
+| **1. 名称反查 + 单资产取数** | 「帮我查一下**贵州茅台酒股份有限公司**从 **2025-06-01 到 2026-06-01** 的**后复权**日线行情，保存到 `output/moutai_hfq.csv`。」 | `resolve_stock_code(keyword="贵州茅台酒股份有限公司")` → `query_stock(ticker="600519", market="a", adjust="hfq", ...)` | 结构化行情 CSV（含换手率、成交额） |
+| **2. 高频分钟线** | 「导出 **510300（沪深300ETF）**最近 **3 个交易日**的 **5 分钟线**。」 | `query_etf(symbol="510300", period="min", freq="5", start_date=..., end_date=...)` | 分钟 K 线 CSV |
+| **3. 宏观利率与信用债** | 「拉取 **10 年期美债收益率**近 5 年数据；顺便查一下**成都东方广益**最近发行的一只信用债信息。」 | `query_global_rates(kind="us_treasury", tenure="10y", ...)` + `query_bond(kind="issue_info", bond_issue="成都东方广益")` | 美债利率 CSV + 最新债券信息 CSV |
+| **4. 多资产对齐 + 制表 + 出图** | 「拉取**紫金矿业、腾讯控股、AAPL、黄金ETF(GLD)** 近一年日线，**按周对齐合并**成宽表（缺失值前向填充），计算各资产**区间收益率、年化波动率和最大回撤**汇总表，并以首日=100画一张**归一化走势对比图**。」 | 4 次行情查询 → `align_series(resample="week", align="outer", fill="ffill")` → pandas 统计 + matplotlib 绘图 | `aligned_assets.csv`、`performance_summary.csv`、`normalized_comparison.png` |
+| **5. 现货基差分析出图** | 「获取**铜(CU)** 最近 3 个月的现货价格、主力合约价格与基差率，并画一张**期现价格与基差率双联图**。」 | `query_spot(kind="sy", symbols=["CU"], start_date=..., end_date=...)` → matplotlib 双联图 | `spot_cu_basis.csv`、`spot_basis_chart.png` |
+| **6. HTML 交互看板** | 「基于上面紫金矿业、腾讯、AAPL、GLD 的周频对齐数据，生成一份**单文件 HTML 交互看板**，包含 KPI 卡片、可点击图例切换的走势图和绩效表。」 | 复用对齐宽表与统计结果 → 生成自包含 HTML | `market_dashboard.html` |
+| **7. 历史时点规则查询** | 「查一下 **2021 年 6 月 1 日**那天 **A 股印花税**的生效标准和来源。」 | `query_trading_rules(market="a", as_of="2021-06-01", parameter="印花税")` | 含生效区间、官方来源与置信度的 CSV（摘要直接完整展示） |
+
+---
+
+### 产物样板包与图例预览（`samples/`）
+
+仓库内置 [`samples/generate_samples.py`](samples/generate_samples.py)，可一键复现上述第 4~6 维度的全部产物至 [`samples/outputs/`](samples/outputs/)：
+
+```bash
+python samples/generate_samples.py          # 离线生成样板数据（稳定可复现）
+python samples/generate_samples.py --live   # 联网拉取最新数据重新生成
+```
+
+- **表类产物**：[`aligned_assets.csv`](samples/outputs/aligned_assets.csv)（周频对齐宽表）、[`performance_summary.csv`](samples/outputs/performance_summary.csv)（收益率/波动率/最大回撤汇总表）、[`spot_cu_basis.csv`](samples/outputs/spot_cu_basis.csv)（铜现货与基差数据）
+- **HTML 交互看板**：[`samples/outputs/market_dashboard.html`](samples/outputs/market_dashboard.html)（浏览器直接打开，支持 KPI 卡片与图例交互切换）
+- **图例预览**：
+
+![多资产周频归一化走势对比图](samples/outputs/normalized_comparison.png)
+
+![铜现货与主力合约价格及基差率双联图](samples/outputs/spot_basis_chart.png)
+
+---
+
+## 调用数据案例（底层 JSON 参数参考）
 
 ### 查询 A 股：贵州茅台
 
@@ -642,44 +709,6 @@ Tool：`align_series`（纯本地合并不联网；`columns`/`names` 与 `file_p
 ```
 
 Tool：`query_trading_rules`（纯本地读包内静态表；不传 `as_of` 取现行值；`market: "commodity_futures"` 返回查交易所当日结算参数的引导性提示而非报错；输出含生效区间/来源/置信度等 12 个字段，可选 `parameter: "印花税"` 子串过滤）
-
----
-
-参考 `demos/mcp_query_demo.py`：它通过 MCP 调用多个工具，读取生成的 CSV，计算归一化价格，并绘制对比图。
-
-```bash
-python demos/mcp_query_demo.py
-```
-
-输出：
-- `demos/outputs/*.csv`：各资产原始行情
-- `demos/outputs/normalized_returns.png`：归一化走势图
-- `demos/outputs/summary.csv`：汇总表
-
----
-
-## 配置
-
-项目根目录的 `config.yaml`：
-
-```yaml
-providers:
-  yahoo:
-    # 默认使用 akshare。设为 true 则默认使用 yfinance。
-    use_yfinance: false
-cache:
-  # download 批量下载的缓存根目录（默认 ./datasource-cache）。
-  # 仅 download CLI 使用；MCP 查询不读写缓存。
-  data_dir: ./datasource-cache
-```
-
-`cache.data_dir` 只影响 `local-datasource download`（见上文"批量下载"）；清单顶层 `data_dir` 与 CLI `--data-dir` 都比它优先。
-
-也可通过环境变量指定配置文件：
-
-```bash
-LOCAL_DATASOURCE_CONFIG=/path/to/config.yaml local-datasource
-```
 
 ---
 

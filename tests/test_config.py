@@ -32,3 +32,19 @@ def test_cache_missing_section_falls_back_to_default(tmp_path):
     empty_cache = tmp_path / "empty.yaml"
     empty_cache.write_text("cache:\n", encoding="utf-8")
     assert load_config(str(empty_cache)).cache.data_dir == "./datasource-cache"
+
+
+def test_output_default_dir_and_user_config_fallback(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("LOCAL_DATASOURCE_CONFIG", raising=False)
+    fake_home = tmp_path / "home"
+    user_cfg_dir = fake_home / ".config" / "local-datasource"
+    user_cfg_dir.mkdir(parents=True)
+    (user_cfg_dir / "config.yaml").write_text(
+        "output:\n  default_dir: ./custom-out\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("pathlib.Path.home", lambda: fake_home)
+
+    cfg = load_config(None)
+    assert cfg.output.default_dir == "./custom-out"

@@ -69,7 +69,7 @@ def test_query_options_schema():
     tools = _tools_by_name()
     schema = tools["query_options"].input_schema
     assert set(schema["properties"]["kind"]["enum"]) == {"months", "contracts", "hist"}
-    assert set(schema["required"]) == {"kind", "file_path"}
+    assert set(schema["required"]) == {"kind"}
 
 
 def test_query_us_options_schema():
@@ -102,7 +102,7 @@ def test_resolve_stock_code_schema():
     tools = _tools_by_name()
     schema = tools["resolve_stock_code"].input_schema
     assert "keyword" in schema["properties"]
-    assert set(schema["required"]) == {"keyword", "file_path"}
+    assert set(schema["required"]) == {"keyword"}
 
 
 def test_query_bond_schema_has_kind_enum():
@@ -127,4 +127,13 @@ def test_query_trading_rules_schema():
     }
     assert "as_of" in schema["properties"]
     assert "parameter" in schema["properties"]
-    assert set(schema["required"]) == {"market", "file_path"}
+    assert set(schema["required"]) == {"market"}
+
+
+def test_query_trading_rules_optional_file_path_uses_default_dir(monkeypatch, tmp_path):
+    from local_datasource import server
+    monkeypatch.chdir(tmp_path)
+    out = server.query_trading_rules(market="a", as_of="2021-06-01", parameter="印花税")
+    assert "CSV written to" in out
+    assert "印花税" in out
+    assert (tmp_path / "output").exists()

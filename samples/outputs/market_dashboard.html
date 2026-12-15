@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Datasource 产物样板看板</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); padding: 24px; }
+    .container { max-width: 1120px; margin: 0 auto; }
+    h1 { font-size: 22px; margin: 0 0 6px; }
+    .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+    .card .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+    .card .val { font-size: 22px; font-weight: 700; }
+    .pos { color: #4ade80; } .neg { color: #f87171; }
+    .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 20px; }
+    .panel h2 { font-size: 15px; margin: 0 0 12px; color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 10px; font-size: 12px; }
+    .legend-item { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    svg { width: 100%; height: 320px; display: block; }
+    code { background: #0b1220; padding: 2px 6px; border-radius: 4px; font-size: 12px; color: #7dd3fc; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Local Datasource 产物样板看板</h1>
+    <div class="sub">对应自然语言提示词：「拉取紫金矿业、腾讯、AAPL、GLD 近一年行情，按周对齐合并，计算区间收益与最大回撤，并生成交互对比看板」</div>
+
+    <div class="grid" id="kpi-grid"></div>
+
+    <div class="panel">
+      <h2>多资产周频归一化走势（基期 = 100，点击图例可切换显示）</h2>
+      <div class="legend" id="chart-legend"></div>
+      <svg id="chart-svg" viewBox="0 0 960 320"></svg>
+    </div>
+
+    <div class="panel">
+      <h2>绩效统计摘要表（对应 performance_summary.csv）</h2>
+      <table>
+        <thead><tr><th>资产名称</th><th>起始值</th><th>期末值</th><th>区间收益率(%)</th><th>年化波动率(%)</th><th>最大回撤(%)</th></tr></thead>
+        <tbody id="summary-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+  <script>
+    const chartData = {"dates": ["2025-06-06", "2025-06-13", "2025-06-20", "2025-06-27", "2025-07-04", "2025-07-11", "2025-07-18", "2025-07-25", "2025-08-01", "2025-08-08", "2025-08-15", "2025-08-22", "2025-08-29", "2025-09-05", "2025-09-12", "2025-09-19", "2025-09-26", "2025-10-03", "2025-10-10", "2025-10-17", "2025-10-24", "2025-10-31", "2025-11-07", "2025-11-14", "2025-11-21", "2025-11-28", "2025-12-05", "2025-12-12", "2025-12-19", "2025-12-26", "2026-01-02", "2026-01-09", "2026-01-16", "2026-01-23", "2026-01-30", "2026-02-06"], "series": {"紫金矿业(601899)": [100.0, 95.47, 103.2, 102.38, 102.38, 106.22, 109.13, 109.71, 112.67, 118.6, 115.76, 118.14, 117.27, 119.59, 113.31, 115.81, 111.1, 114.13, 110.7, 101.22, 102.56, 97.85, 95.58, 98.43, 102.38, 100.81, 95.17, 106.63, 99.71, 100.41, 93.6, 96.57, 97.97, 98.95, 92.79, 97.62], "腾讯控股(00700)": [100.0, 101.74, 105.01, 103.78, 104.92, 98.85, 96.97, 101.11, 99.97, 107.03, 104.82, 96.41, 92.89, 95.12, 96.28, 95.39, 95.12, 98.37, 104.74, 105.03, 103.37, 102.7, 100.18, 98.02, 99.55, 104.15, 114.06, 112.06, 122.03, 116.52, 117.95, 118.76, 119.32, 114.77, 120.82, 120.66], "苹果(AAPL)": [100.0, 101.76, 107.73, 110.02, 105.39, 104.2, 102.07, 103.88, 105.75, 101.62, 95.91, 101.98, 96.76, 98.76, 96.7, 93.54, 95.94, 97.32, 104.1, 105.54, 97.72, 99.97, 101.01, 104.63, 108.6, 107.81, 110.32, 103.02, 98.79, 102.4, 101.11, 105.85, 107.26, 112.47, 108.07, 105.25], "黄金ETF(GLD)": [100.0, 100.7, 104.24, 100.21, 100.96, 101.93, 100.23, 101.76, 97.81, 99.87, 98.06, 96.71, 96.94, 97.8, 95.57, 96.32, 96.33, 93.69, 95.34, 95.15, 96.45, 95.3, 98.28, 99.07, 96.38, 91.06, 91.19, 94.57, 96.5, 97.67, 95.94, 91.33, 92.35, 91.79, 91.53, 88.66]}};
+    const summaryRows = [{"资产名称": "紫金矿业(601899)", "起始值": 17.2, "期末值": 16.79, "区间收益率(%)": -2.38, "年化波动率(%)": 32.62, "最大回撤(%)": -22.41}, {"资产名称": "腾讯控股(00700)", "起始值": 400.97, "期末值": 483.8, "区间收益率(%)": 20.66, "年化波动率(%)": 28.43, "最大回撤(%)": -13.2}, {"资产名称": "苹果(AAPL)", "起始值": 210.83, "期末值": 221.9, "区间收益率(%)": 5.25, "年化波动率(%)": 27.68, "最大回撤(%)": -14.99}, {"资产名称": "黄金ETF(GLD)", "起始值": 224.51, "期末值": 199.04, "区间收益率(%)": -11.34, "年化波动率(%)": 16.67, "最大回撤(%)": -14.95}];
+    const colors = ["#38bdf8", "#4ade80", "#fb923c", "#facc15"];
+    const active = new Set(Object.keys(chartData.series));
+
+    const kpiGrid = document.getElementById("kpi-grid");
+    const tbody = document.getElementById("summary-tbody");
+    summaryRows.forEach((r) => {
+      const cls = r["区间收益率(%)"] >= 0 ? "pos" : "neg";
+      const sign = r["区间收益率(%)"] >= 0 ? "+" : "";
+      kpiGrid.innerHTML += `<div class="card"><div class="label">${r["资产名称"]}</div><div class="val ${cls}">${sign}${r["区间收益率(%)"]}%</div><div class="label">最大回撤 ${r["最大回撤(%)"]}% · 年化波动 ${r["年化波动率(%)"]}%</div></div>`;
+      tbody.innerHTML += `<tr><td>${r["资产名称"]}</td><td>${r["起始值"]}</td><td>${r["期末值"]}</td><td class="${cls}">${sign}${r["区间收益率(%)"]}%</td><td>${r["年化波动率(%)"]}%</td><td class="neg">${r["最大回撤(%)"]}%</td></tr>`;
+    });
+
+    function renderChart() {
+      const svg = document.getElementById("chart-svg");
+      const W = 960, H = 320, padL = 48, padR = 20, padT = 18, padB = 28;
+      const names = Object.keys(chartData.series).filter((n) => active.has(n));
+      let minV = 100, maxV = 100;
+      names.forEach((n) => chartData.series[n].forEach((v) => { if (v !== null) { minV = Math.min(minV, v); maxV = Math.max(maxV, v); } }));
+      const span = Math.max(10, maxV - minV);
+      minV -= span * 0.08; maxV += span * 0.08;
+      const nPts = chartData.dates.length;
+      const x = (i) => padL + (i / Math.max(1, nPts - 1)) * (W - padL - padR);
+      const y = (v) => padT + (1 - (v - minV) / (maxV - minV)) * (H - padT - padB);
+
+      let out = "";
+      for (let g = 0; g <= 4; g++) {
+        const val = minV + (g / 4) * (maxV - minV);
+        const yy = y(val);
+        out += `<line x1="${padL}" y1="${yy}" x2="${W - padR}" y2="${yy}" stroke="#334155" stroke-dasharray="3,3" />`;
+        out += `<text x="4" y="${yy + 4}" fill="#94a3b8" font-size="11">${val.toFixed(0)}</text>`;
+      }
+      out += `<line x1="${padL}" y1="${y(100)}" x2="${W - padR}" y2="${y(100)}" stroke="#64748b" stroke-dasharray="5,4" />`;
+      Object.keys(chartData.series).forEach((name, idx) => {
+        if (!active.has(name)) return;
+        const pts = chartData.series[name].map((v, i) => v === null ? null : `${x(i).toFixed(1)},${y(v).toFixed(1)}`).filter(Boolean).join(" ");
+        out += `<polyline fill="none" stroke="${colors[idx % colors.length]}" stroke-width="2.4" points="${pts}" />`;
+      });
+      out += `<text x="${padL}" y="${H - 6}" fill="#94a3b8" font-size="11">${chartData.dates[0] || ""}</text>`;
+      out += `<text x="${W - padR - 70}" y="${H - 6}" fill="#94a3b8" font-size="11">${chartData.dates[nPts - 1] || ""}</text>`;
+      svg.innerHTML = out;
+    }
+
+    const legend = document.getElementById("chart-legend");
+    Object.keys(chartData.series).forEach((name, idx) => {
+      const el = document.createElement("span");
+      el.className = "legend-item";
+      el.innerHTML = `<span class="dot" style="background:${colors[idx % colors.length]}"></span><span>${name}</span>`;
+      el.onclick = () => {
+        if (active.has(name) && active.size > 1) active.delete(name); else active.add(name);
+        el.style.opacity = active.has(name) ? "1" : "0.4";
+        renderChart();
+      };
+      legend.appendChild(el);
+    });
+    renderChart();
+  </script>
+</body>
+</html>

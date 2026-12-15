@@ -76,6 +76,16 @@ compatibility: |
 - 分钟数据深度受免费源限制（期货约 4 交易日、腾讯系约 8 交易日、Yahoo 1m 约 7 天 / 5-15-30m 约 60 天 / 60m 约 730 天），请求超出覆盖会**报错并提示补数**（从 Wind/终端导出 Excel），不要把残缺数据当完整历史用；中证官网源慢约 10 秒且无分钟；ETF 日线无复权；境内期权仅日线。期货主连日线是全历史（自品种上市日或 2005-01-04 取较早，共 83 个主连品种；IF0 特例仅自 2017-01-17 起），可放心拉长区间。
 - 美股期权链走 yfinance（免 key）：`query_us_options` 先用 `kind=expiries` 拿到期日，再 `kind=chain` 查 calls/puts；无期权/无数据的标的会明确报错。
 
+## 自然语言 → 参数映射约定
+
+1. **相对时间换算**：将"近一年""今年以来""最近3天"等换算为 `YYYY-MM-DD`。请求分钟线前先核对 4~8 交易日覆盖上限，明显超出时直接告知用户，不盲目调用。
+2. **输出路径策略**：`resolve_stock_code`、`query_trading_rules`、`query_options` 支持省略 `file_path`（自动落盘至 `output.default_dir` 并在摘要中展示≤20行完整结果）；其余工具若用户未指定保存位置，统一使用语义化路径（如 `./output/<symbol>_<kind>.csv`），避免硬编码 `/tmp` 引发跨平台路径问题。
+3. **加工制表 / 制图 / HTML 看板**：当用户不仅要原始数据，还要"对齐合并""算回撤/收益率""画走势图/基差图"或"生成 HTML 报告"时，先调用查询工具落盘，多资产场景优先用 `align_series` 合并宽表，再用 `pandas`/`matplotlib` 或生成单文件 HTML 看板（产物结构可参考 `samples/generate_samples.py`）。
+4. **单位与口径防错**：
+   - `query_fx(kind="mid")` 返回 **100 外币 = X 人民币**，向用户汇报或参与换算时须主动除以 100 或注明单位；
+   - `query_stock` A 股 `turnover` 为小数（`0.0036` 即 `0.36%`）。
+5. **慢接口与限流保护**：`query_bond(issue_info)` 首次查询约 75 秒（同会话 10 分钟内复用内存防抖缓存），`query_index(930xxx)` 约 10 秒，`query_spot(sy)` / `query_fx(bochina)` 长区间较慢——调用前可简短提示耗时，**切勿因等待而中断并频繁重试**（易触发货币网 HTTP 421）。
+
 ## 三、各工具要点
 
 > 调用示例（JSON）见 `README.md` § 调用数据案例。
@@ -165,13 +175,14 @@ compatibility: |
 
 ## 四、标准工作流
 
-1. **单只股票走势**：识别 market+ticker → `query_stock` 给日期范围 → 读 CSV 预览展示统计 → 按需绘图。
-2. **商品/ETF 价格**：判断是否有美股代码（`GLD`/`SPY`）→ `query_yfinance` 选 period → 返回预览。
-3. **宏观指标**：确认指标代码（GDP `NY.GDP.MKTP.CD` / CPI `FP.CPI.TOTL`）→ `query_worldbank` → 返回表格。
-4. **arXiv 检索**：`query_arxiv` → 整理标题/作者/PDF 链接展示。
-5. **多资产归一化对比**：依次调 `query_stock`/`query_yfinance` 落盘各 CSV → Agent 用 pandas 对齐日期、以首日收盘价为 100 计算归一化 → matplotlib 绘图保存 → 展示汇总表+图。可复用 `demos/mcp_query_demo.py`。
-6. **美股/外盘盘中分钟线与盘前盘后**：`query_yfinance(ticker=..., interval="5m", start_date=..., end_date=..., prepost=True)` → 自动走 Yahoo Finance，超免费窗口时按 `CoverageError` 提示收窄区间或改日线。
-7. **美股期权链查询**：先 `query_us_options(symbol=..., kind="expiries")` 获取到期日 → 再 `query_us_options(symbol=..., kind="chain", expiry=..., option_type="all"|"call"|"put")` 落盘期权链 CSV。
+1. **单只股票走势**：识别 market+ticker（名称先 `resolve_stock_code`）→ `query_stock` → 依据摘要中的 `Date range` 与预览核验完整性 → 按需绘图或算指标。
+2. **美股/海外资产**：优先 `query_yfinance`（默认 akshare）；仅 akshare 缺失或用户指定时设 `use_yfinance=true`。
+3. **美股/外盘盘中分钟线与盘前盘后**：`query_yfinance(ticker=..., interval="5m", start_date=..., end_date=..., prepost=True)` → 自动走 Yahoo Finance，超免费窗口时按 `CoverageError` 提示收窄区间或改日线。
+4. **美股期权链查询**：先 `query_us_options(symbol=..., kind="expiries")` 获取到期日 → 再 `query_us_options(symbol=..., kind="chain", expiry=..., option_type="all"|"call"|"put")` 落盘期权链 CSV。
+5. **宏观指标 & 论文**：`query_worldbank`（不确定指标代码时先确认或用 GDP 试探）；`query_arxiv` 整理标题/作者/PDF 链接。
+6. **多资产对齐与可视化**：依次调用各查询工具落盘 CSV → 调用 `align_series`（按需 `outer`/`inner`、`ffill`、`week`/`month` 重采样）合并成宽表 → 计算区间收益/波动率/最大回撤，并用 `matplotlib` 出图或生成单文件 HTML 交互看板（参考 `samples/generate_samples.py`）。
+7. **国内期权两步查询**：先 `query_options(kind=months/contracts, underlying=...)` 获取合约代码 → 再 `query_options(kind=hist, symbol=...)` 查日线。
+8. **回测规则校准**：调用 `query_trading_rules(market=..., as_of=YYYY-MM-DD)` 获取当时生效的税费/涨跌幅/保证金参数（`commodity_futures` 会返回查交易所当日结算参数的引导行）。
 
 ## 五、错误处理
 

@@ -28,7 +28,10 @@
 """
 from __future__ import annotations
 
+import re
 import sys
+from datetime import datetime
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -75,6 +78,15 @@ class _UnknownToolError(ToolError):
     """内部信号：工具名不存在。_safe_summary 仅放行此子类，避免误放行业务路径的普通 ToolError。"""
 
 
+def _default_file_path(tool_name: str, hint: str | None = None) -> str:
+    """为未显式指定 file_path 的轻量查询生成默认输出路径。"""
+    base_dir = Path(load_config().output.default_dir)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_hint = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", (hint or "").strip()).strip("_")
+    filename = f"{tool_name}_{safe_hint}_{stamp}.csv" if safe_hint else f"{tool_name}_{stamp}.csv"
+    return str(base_dir / filename)
+
+
 def _summary_for(name: str, arguments: dict[str, Any]) -> str:
     """按 tool 名路由到 provider（与基线 handle_call_tool 分支一一对应）。"""
     if name == "query_stock":
@@ -108,6 +120,8 @@ def _summary_for(name: str, arguments: dict[str, Any]) -> str:
         _, summary = _query_global_rates(**arguments)
     elif name == "query_fx":
         _, summary = _query_fx(**arguments)
+        if arguments.get("kind") == "mid":
+            summary += "\nNote: 央行中间价口径为 100 外币 = X 人民币（除日元等按原表百单位计价外均需注意换算）。"
     elif name == "query_spot":
         _, summary = _query_spot(**arguments)
     elif name == "align_series":
@@ -192,13 +206,14 @@ def align_series(
 @mcp.tool(structured_output=False)
 def query_trading_rules(
     market: Annotated[Literal["a", "etf", "cffex", "treasury_futures", "margin", "option", "hk_connect", "commodity_futures"], Field(description="Rule market: a (A股), etf, cffex (股指期货/期权品种), treasury_futures, margin (两融), option, hk_connect (港股通), commodity_futures (引导行)")],
-    file_path: Annotated[str, Field(description="Output CSV file path")],
+    file_path: Annotated[str | None, Field(description="Optional output CSV file path (defaults to output.default_dir)")] = None,
     as_of: Annotated[str | None, Field(description="生效日判定日期 YYYY-MM-DD; default today")] = None,
     parameter: Annotated[str | None, Field(description="Optional substring filter on parameter column (case-insensitive), e.g. 印花税/涨跌幅/融资保证金")] = None,
 ) -> str:
     """查询当时生效的中国交易规则参数(印花税/过户费/涨跌幅/T+1/股指期货与国债期货保证金及平今费/融资保证金/期权与港股通费率),按 as_of 命中生效区间,缺省取今天;每行含生效区间/来源/置信度(official/media/to_verify/market_estimate);market=commodity_futures 返回查交易所当日结算参数的引导行。输出写入 file_path 为 CSV。"""
+    resolved_path = file_path or _default_file_path("query_trading_rules", market)
     return _safe_summary("query_trading_rules", {
-        "market": market, "file_path": file_path, "as_of": as_of, "parameter": parameter,
+        "market": market, "file_path": resolved_path, "as_of": as_of, "parameter": parameter,
     })
 
 
@@ -289,11 +304,12 @@ def query_convertible_bond(
 @mcp.tool(structured_output=False)
 def resolve_stock_code(
     keyword: Annotated[str, Field(description="Stock name or keyword, e.g. 茅台 / 贵州茅台酒股份有限公司")],
-    file_path: Annotated[str, Field(description="Output CSV file path")],
+    file_path: Annotated[str | None, Field(description="Optional output CSV file path (defaults to output.default_dir)")] = None,
 ) -> str:
     """Resolve A-share stock code by company name (abbreviation or full name). Output is written to file_path as CSV with candidate rows (代码+名称). 简称精确命中;全称能命中简称子串则返回;城投/非上市发行人返回空候选。多候选时 Agent/用户从中选,再调 query_stock 查行情。"""
+    resolved_path = file_path or _default_file_path("resolve_stock_code", keyword)
     return _safe_summary("resolve_stock_code", {
-        "keyword": keyword, "file_path": file_path,
+        "keyword": keyword, "file_path": resolved_path,
     })
 
 
@@ -332,7 +348,7 @@ def query_etf(
 @mcp.tool(structured_output=False)
 def query_options(
     kind: Annotated[Literal["months", "contracts", "hist"], Field(description="Query type")],
-    file_path: Annotated[str, Field(description="Output CSV file path")],
+    file_path: Annotated[str | None, Field(description="Optional output CSV file path (defaults to output.default_dir)")] = None,
     underlying: Annotated[str | None, Field(description="Underlying: 50ETF/300ETF/500ETF/科创50ETF/IO/HO/MO (months/contracts)")] = None,
     symbol: Annotated[str | None, Field(description="Option contract code e.g. 10003889 or IO2706-P-5600 (hist)")] = None,
     start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD (hist)")] = None,
@@ -340,8 +356,9 @@ def query_options(
     trade_date: Annotated[str | None, Field(description="Trade date YYYY-MM-DD (contracts/CFFEX, default today)")] = None,
 ) -> str:
     """Query China options (SSE ETF options + CFFEX index options IO/HO/MO). Output is written to file_path as CSV. kind=months: 标的到期月份. kind=contracts: 当月合约清单. kind=hist: 单合约日线. 本轮仅日线; 找合约代码先用 months/contracts."""
+    resolved_path = file_path or _default_file_path("query_options", underlying or symbol or kind)
     return _safe_summary("query_options", {
-        "kind": kind, "file_path": file_path, "underlying": underlying, "symbol": symbol,
+        "kind": kind, "file_path": resolved_path, "underlying": underlying, "symbol": symbol,
         "start_date": start_date, "end_date": end_date, "trade_date": trade_date,
     })
 

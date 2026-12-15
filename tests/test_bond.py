@@ -7,6 +7,14 @@ import pytest
 from local_datasource.providers.bond import query_bond
 
 
+@pytest.fixture(autouse=True)
+def _clear_cm_cache():
+    from local_datasource.providers import bond
+    bond._CM_CACHE.clear()
+    yield
+    bond._CM_CACHE.clear()
+
+
 def test_normalize_bond_code_strips_ib_suffix():
     from local_datasource.providers import bond
     assert bond._normalize_bond_code("2180495.IB") == "2180495"

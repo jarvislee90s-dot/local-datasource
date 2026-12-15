@@ -47,16 +47,9 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Outputs from demo scripts
-demos/outputs/
-
-# Local debug/reference files not needed in the published package
-Reference/
-demos/connectivity_report.md
-demos/test_data_connectivity.py
-
 # Playwright MCP page snapshots
 .playwright-mcp/
 
-# 探测产物
+# 本地默认输出与批量下载缓存
 output/
+datasource-cache/
