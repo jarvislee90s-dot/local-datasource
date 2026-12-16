@@ -15,6 +15,9 @@ import yfinance as yf
 
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import CoverageError, guard_minute_depth
+from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.schema import guard_preflight_minute_span, map_direct, to_stooq_symbol
+from local_datasource.providers.sources import fetch_stooq_daily, fetch_tencent_http_daily
 
 
 Period = Literal["1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "max"]
@@ -40,6 +43,21 @@ _PERIOD_DAYS = {
 }
 
 
+_EM_CN_COLS: dict[str, str] = {
+    "日期": "date",
+    "开盘": "open",
+    "最高": "high",
+    "最低": "low",
+    "收盘": "close",
+    "成交量": "volume",
+    "成交额": "amount",
+    "振幅": "amplitude",
+    "涨跌幅": "pct_chg",
+    "涨跌额": "chg",
+    "换手率": "turnover",
+}
+
+
 def _period_to_dates(period: Period, end_date: datetime | None = None) -> tuple[str, str]:
     """将 period 转换为 ``(start_date, end_date)`` 日期字符串。"""
     end = end_date or datetime.now()
@@ -57,12 +75,76 @@ def _query_akshare(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
     return df
 
 
+def _query_eastmoney_us(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
+    """通过 akshare 东财美股日线接口获取数据并映射为规范 schema。"""
+    start_fmt = start_date.replace("-", "")
+    end_fmt = end_date.replace("-", "")
+    df = ak.stock_us_hist_em(
+        symbol=ticker.upper(),
+        period="daily",
+        start_date=start_fmt,
+        end_date=end_fmt,
+        adjust="qfq",
+    )
+    return map_direct(
+        df,
+        "stock_daily",
+        rename=_EM_CN_COLS,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+def _query_tencent_us(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
+    """通过腾讯 HTTP 美股日线接口获取数据并映射为规范 schema。"""
+    df = fetch_tencent_http_daily(
+        f"us{ticker.upper()}",
+        start_date=start_date,
+        end_date=end_date,
+        adjust="qfq",
+    )
+    return map_direct(
+        df,
+        "stock_daily",
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+def _stooq_symbol_and_schema(ticker: str) -> tuple[str, str]:
+    """根据代码特征返回 (Stooq 代码, 规范 schema 名)。"""
+    upper = str(ticker or "").strip().upper()
+    if upper.endswith("=X"):
+        return to_stooq_symbol(ticker, "fx"), "fx_daily"
+    if upper.startswith("^") or upper.endswith("=F"):
+        return upper.lower(), "global_index_daily"
+    return to_stooq_symbol(ticker, "us"), "stock_daily"
+
+
+def _query_stooq_daily(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
+    """通过 Stooq 获取日线数据并映射为规范 schema。"""
+    stooq_sym, schema_name = _stooq_symbol_and_schema(ticker)
+    df = fetch_stooq_daily(stooq_sym, start_date=start_date, end_date=end_date)
+    return map_direct(
+        df,
+        schema_name,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
 def _normalize_ticker(ticker: str) -> str:
     """单标的校验：空值、含空白或逗号（多标的）时报错，返回 strip 后的 ticker。"""
     text = str(ticker or "").strip()
     if not text or any(ch.isspace() for ch in text) or "," in text:
         raise ValueError("query_yfinance 仅支持单个 ticker（不支持空值、空白分隔或逗号分隔的多标的）")
     return text
+
+
+def _is_foreign_ticker(ticker: str) -> bool:
+    """判断是否为外盘指数（^）、期货（=F）或外汇（=X）符号。"""
+    upper = str(ticker or "").strip().upper()
+    return upper.startswith("^") or upper.endswith(("=F", "=X"))
 
 
 def _needs_yfinance(ticker: str, use_yfinance: bool, interval: Interval, prepost: bool) -> bool:
@@ -73,8 +155,7 @@ def _needs_yfinance(ticker: str, use_yfinance: bool, interval: Interval, prepost
     """
     if use_yfinance or interval != "1d" or prepost:
         return True
-    upper = str(ticker or "").strip().upper()
-    return upper.startswith("^") or upper.endswith(("=F", "=X"))
+    return _is_foreign_ticker(ticker)
 
 
 def _query_yfinance(
@@ -175,12 +256,13 @@ def query_yfinance(
                 f"或从 Wind/终端导出 Excel 提供补数"
             )
 
-    if start_date and end_date:
-        s, e = start_date, end_date
-    else:
-        s, e = _period_to_dates(period)
+    if interval != "1d" or prepost:
+        if interval != "1d" and start_date and end_date:
+            window = _MINUTE_WINDOW_DAYS[interval]
+            window_start = (datetime.now() - timedelta(days=window)).strftime("%Y-%m-%d")
+            if start_date >= window_start:
+                guard_preflight_minute_span(interval, start_date, end_date)
 
-    if _needs_yfinance(ticker, use_yfinance, interval, prepost):
         df = _query_yfinance(ticker, period, start_date, end_date, interval, prepost)
         if df.empty:
             _raise_empty_yfinance(ticker, start_date, interval)
@@ -192,10 +274,48 @@ def query_yfinance(
             # 起点在窗口内但早于 earliest（周末/休市）属正常，不误报 CoverageError。
             if start_date < window_start and start_date < earliest:
                 guard_minute_depth(df, start_date, dt_col="datetime", source="Yahoo Finance")
-    else:
-        try:
-            df = _query_akshare(ticker, s, e)
-        except Exception as ex:
-            raise RuntimeError(f"akshare failed for {ticker}: {ex}. Try use_yfinance=True or check the ticker.") from ex
+        return format_csv_output(df, file_path, source_label="yahoo")
 
-    return format_csv_output(df, file_path)
+    if start_date and end_date:
+        s, e = start_date, end_date
+    else:
+        s, e = _period_to_dates(period)
+
+    yahoo_cand = SourceCandidate(
+        vendor="yahoo",
+        region="overseas",
+        fetcher=lambda: _query_yfinance(ticker, period, start_date, end_date, interval, prepost),
+    )
+    stooq_cand = SourceCandidate(
+        vendor="stooq",
+        region="overseas",
+        fetcher=lambda: _query_stooq_daily(ticker, s, e),
+    )
+    sina_cand = SourceCandidate(
+        vendor="sina",
+        region="cn",
+        fetcher=lambda: _query_akshare(ticker, s, e),
+    )
+    em_cand = SourceCandidate(
+        vendor="eastmoney",
+        region="cn",
+        fetcher=lambda: _query_eastmoney_us(ticker, s, e),
+    )
+    tencent_cand = SourceCandidate(
+        vendor="tencent",
+        region="cn",
+        fetcher=lambda: _query_tencent_us(ticker, s, e),
+    )
+
+    if _is_foreign_ticker(ticker):
+        dataset = "global_daily"
+        candidates = [yahoo_cand, stooq_cand]
+    elif use_yfinance:
+        dataset = "us_daily"
+        candidates = [yahoo_cand, stooq_cand, sina_cand, em_cand, tencent_cand]
+    else:
+        dataset = "us_daily"
+        candidates = [sina_cand, em_cand, tencent_cand, yahoo_cand, stooq_cand]
+
+    res = get_router().fetch(dataset, candidates)
+    return format_csv_output(res.df, file_path, source_label=res.format_label())
