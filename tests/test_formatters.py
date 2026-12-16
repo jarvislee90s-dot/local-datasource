@@ -31,3 +31,18 @@ def test_format_csv_output_truncates_large_table_to_five_rows(tmp_path):
     assert "Date range: 2026-01-01 ~ 2026-01-25" in summary
     assert "2026-01-05" in summary
     assert "2026-01-06" not in summary
+
+
+def test_format_csv_output_with_source_label(tmp_path):
+    df = pd.DataFrame({"date": ["2026-01-01"], "close": [100.0]})
+    out = str(tmp_path / "src.csv")
+    _, summary = format_csv_output(df, out, source_label="yahoo (fallback, adj≈qfq)")
+    assert "Rows: 1, Columns: 2, Source: yahoo (fallback, adj≈qfq)" in summary
+
+
+def test_format_csv_output_without_source_label_unchanged(tmp_path):
+    df = pd.DataFrame({"date": ["2026-01-01"], "close": [100.0]})
+    out = str(tmp_path / "nosrc.csv")
+    _, summary = format_csv_output(df, out)
+    assert "Source:" not in summary
+    assert "Rows: 1, Columns: 2\n" in summary
