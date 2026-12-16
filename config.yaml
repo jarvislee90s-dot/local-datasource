@@ -11,3 +11,9 @@ providers:
 # 默认注释（不启用）时使用内置默认 ./datasource-cache。
 # cache:
 #   data_dir: ./datasource-cache
+
+# 多源路由与熔断故障转移配置（默认全自动，无需配置即可开箱使用）。
+# routing:
+#   disabled_sources: []
+#   cooldown_steps: [180, 600, 1800]
+#   timeout_seconds: 15.0
