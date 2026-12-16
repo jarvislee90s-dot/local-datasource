@@ -6,6 +6,14 @@ import pandas as pd
 import pytest
 
 from local_datasource.providers.index import query_index
+from local_datasource.providers.router import get_router
+
+
+@pytest.fixture(autouse=True)
+def _reset_router():
+    get_router().reset()
+    yield
+    get_router().reset()
 
 
 # ---------- 归一化 ----------
@@ -98,6 +106,94 @@ def test_query_index_min_happy(monkeypatch, tmp_path):
     _, summary = query_index(symbol="000852", file_path=str(tmp_path / "m.csv"),
                              period="min", start_date="2026-08-27", end_date="2026-08-27")
     assert "Rows: 1" in summary
+
+
+def test_query_index_hs_daily_falls_back_to_tencent(monkeypatch, tmp_path):
+    from local_datasource.providers import index
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429 Too Many Requests")
+
+    tx_df = pd.DataFrame({
+        "date": ["2026-08-26", "2026-08-27"],
+        "open": [6000.0, 6010.0],
+        "close": [6020.0, 6030.0],
+        "high": [6050.0, 6060.0],
+        "low": [5980.0, 5990.0],
+    })
+    monkeypatch.setattr(index.ak, "index_zh_daily_sina", _fail)
+    monkeypatch.setattr(index.ak, "index_zh_hist_em", _fail)
+    monkeypatch.setattr(index.ak, "index_zh_daily_tx", lambda **kwargs: tx_df.copy())
+
+    out_path = tmp_path / "idx_tx.csv"
+    _, summary = query_index(
+        symbol="000852",
+        file_path=str(out_path),
+        period="daily",
+        start_date="2026-08-26",
+        end_date="2026-08-27",
+    )
+    assert "Source: tencent (fallback)" in summary
+    assert "Rows: 2" in summary
+    written = pd.read_csv(out_path)
+    assert "volume" in written.columns
+    assert list(written["volume"]) == [0.0, 0.0]
+
+
+def test_query_index_csindex_falls_back_to_eastmoney(monkeypatch, tmp_path):
+    from local_datasource.providers import index
+
+    get_router().reset()
+
+    def _fail_csi(*args, **kwargs):
+        raise ConnectionError("503 Service Unavailable")
+
+    em_df = pd.DataFrame({
+        "日期": ["2026-08-26", "2026-08-27"],
+        "开盘": [1200.0, 1210.0],
+        "收盘": [1234.5, 1245.0],
+        "最高": [1240.0, 1250.0],
+        "最低": [1195.0, 1205.0],
+        "成交量": [1000, 1100],
+        "成交额": [100000.0, 110000.0],
+    })
+    monkeypatch.setattr(index.ak, "index_hist_csindex", _fail_csi)
+    monkeypatch.setattr(index.ak, "index_zh_hist_em", lambda **kwargs: em_df.copy())
+
+    out_path = tmp_path / "idx_csi_em.csv"
+    _, summary = query_index(
+        symbol="930050",
+        file_path=str(out_path),
+        period="daily",
+        start_date="2026-08-26",
+        end_date="2026-08-27",
+    )
+    assert "Source: eastmoney (fallback)" in summary
+    assert "Rows: 2" in summary
+
+
+def test_query_index_min_preflight_guard_blocks_before_network(monkeypatch, tmp_path):
+    from local_datasource.providers import common, index
+
+    get_router().reset()
+
+    def _no_network(*args, **kwargs):
+        raise AssertionError("network should not be called when preflight guard blocks")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _no_network)
+    monkeypatch.setattr(index.ak, "index_zh_hist_min_em", _no_network, raising=False)
+
+    with pytest.raises(ValueError, match="高频前置护栏"):
+        query_index(
+            symbol="000852",
+            file_path=str(tmp_path / "idx_min.csv"),
+            period="min",
+            freq="1",
+            start_date="2025-01-01",
+            end_date="2026-01-01",
+        )
 
 
 # ---------- 集成 ----------
