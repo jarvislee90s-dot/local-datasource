@@ -21,6 +21,14 @@ import pytest
 from local_datasource.providers import common as ds_common
 from local_datasource.providers import global_rates as gr
 from local_datasource.providers.global_rates import query_global_rates
+from local_datasource.providers.router import get_router
+
+
+@pytest.fixture(autouse=True)
+def _reset_router():
+    get_router().reset()
+    yield
+    get_router().reset()
 
 
 # ---------- 参数校验(纯逻辑,不连网) ----------
@@ -316,12 +324,14 @@ def test_dxy_date_filter(monkeypatch, tmp_path):
 def test_dxy_eastmoney_column_drift_raises(monkeypatch, tmp_path):
     drifted = _fake_em_dxy().rename(columns={"最新价": "收盘"})
     monkeypatch.setattr(gr.ak, "index_global_hist_em", lambda symbol: drifted)
+    monkeypatch.setattr(ds_common.yf, "download", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("yahoo blocked")))
+    monkeypatch.setattr(gr, "fetch_stooq_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("stooq blocked")))
     with pytest.raises(ValueError, match="列名不受支持"):
         query_global_rates(kind="dxy", file_path=str(tmp_path / "x.csv"))
 
 
 def test_dxy_all_sources_unreachable(monkeypatch, tmp_path):
-    """两源均失败 → ValueError 含"不可达" + 代理/网络指引 + 列出尝试过的源,保留异常链。"""
+    """全源均失败 → ValueError 含"不可达" + 代理/网络指引 + 列出尝试过的源,保留异常链。"""
 
     def em_fail(symbol):
         raise gr.requests.exceptions.RemoteDisconnected("remote disconnected")
@@ -329,8 +339,12 @@ def test_dxy_all_sources_unreachable(monkeypatch, tmp_path):
     def yf_fail(ticker, **kwargs):
         raise ConnectionError("yahoo blocked")
 
+    def stooq_fail(symbol, start_date=None, end_date=None):
+        raise ConnectionError("stooq blocked")
+
     monkeypatch.setattr(gr.ak, "index_global_hist_em", em_fail)
     monkeypatch.setattr(ds_common.yf, "download", yf_fail)
+    monkeypatch.setattr(gr, "fetch_stooq_daily", stooq_fail)
     with pytest.raises(ValueError) as excinfo:
         query_global_rates(kind="dxy", file_path=str(tmp_path / "x.csv"))
     msg = str(excinfo.value)
@@ -396,6 +410,7 @@ def test_vix_retries_once_then_raises(monkeypatch, tmp_path):
         raise gr.requests.exceptions.Timeout("timed out")
 
     monkeypatch.setattr(gr.requests, "get", timeout_get)
+    monkeypatch.setattr(gr, "fetch_yahoo_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("yahoo blocked")))
     with pytest.raises(ValueError, match="不可达") as excinfo:
         query_global_rates(kind="vix", file_path=str(tmp_path / "v.csv"))
     assert len(calls) == 2, "失败后应恰好重试一次"
@@ -418,8 +433,69 @@ def test_vix_cboe_column_drift_raises(monkeypatch, tmp_path):
     drifted = _VIX_SAMPLE_CSV.replace("CLOSE", "CLOSE_PRICE")
     monkeypatch.setattr(
         gr.requests, "get", lambda url, timeout: _FakeTextResponse(drifted))
+    monkeypatch.setattr(gr, "fetch_yahoo_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("yahoo blocked")))
     with pytest.raises(ValueError, match="列名不受支持"):
         query_global_rates(kind="vix", file_path=str(tmp_path / "x.csv"))
+
+
+def test_global_rates_dxy_falls_back_to_stooq(monkeypatch, tmp_path):
+    get_router().reset()
+    captured = {}
+
+    def fail_em():
+        raise ConnectionError("eastmoney down")
+
+    def fail_yf(start_date, end_date):
+        raise ConnectionError("429")
+
+    def fake_stooq(symbol, start_date=None, end_date=None):
+        captured["symbol"] = symbol
+        return pd.DataFrame({
+            "date": ["2026-09-04", "2026-09-03"],
+            "open": [101.5, 100.9],
+            "high": [102.3, 102.0],
+            "low": [101.0, 100.5],
+            "close": [102.1, 101.5],
+        })
+
+    monkeypatch.setattr(gr, "_query_dxy_eastmoney", fail_em)
+    monkeypatch.setattr(gr, "_query_dxy_yfinance", fail_yf)
+    monkeypatch.setattr(gr, "fetch_stooq_daily", fake_stooq)
+
+    file_path, summary = query_global_rates(kind="dxy", file_path=str(tmp_path / "d.csv"))
+    assert captured["symbol"] == "dx.f"
+    assert "Source: stooq (fallback)" in summary
+    out = pd.read_csv(file_path)
+    assert list(out.columns) == ["date", "open", "high", "low", "close"]
+    assert out["date"].tolist() == ["2026-09-03", "2026-09-04"]
+
+
+def test_global_rates_vix_falls_back_to_yahoo(monkeypatch, tmp_path):
+    get_router().reset()
+    captured = {}
+
+    def fail_cboe(start_date, end_date):
+        raise ConnectionError("timeout")
+
+    def fake_yahoo(ticker, start_date, end_date, columns):
+        captured["ticker"] = ticker
+        return pd.DataFrame({
+            "date": ["2026-09-03", "2026-09-04"],
+            "open": [15.0, 15.5],
+            "high": [16.0, 16.2],
+            "low": [14.8, 15.1],
+            "close": [15.6, 16.0],
+        })
+
+    monkeypatch.setattr(gr, "_query_vix_cboe", fail_cboe)
+    monkeypatch.setattr(gr, "fetch_yahoo_daily", fake_yahoo)
+
+    file_path, summary = query_global_rates(kind="vix", file_path=str(tmp_path / "v.csv"))
+    assert captured["ticker"] == "^VIX"
+    assert "Source: yahoo (fallback)" in summary
+    out = pd.read_csv(file_path)
+    assert list(out.columns) == ["date", "open", "high", "low", "close"]
+    assert out["date"].tolist() == ["2026-09-03", "2026-09-04"]
 
 
 # ---------- 集成冒烟(连网,SKIP_INTEGRATION=1 跳过) ----------

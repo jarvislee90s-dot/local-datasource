@@ -26,6 +26,9 @@ from local_datasource.providers.common import (
     require_columns,
     to_compact_date,
 )
+from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.schema import map_direct, to_stooq_symbol
+from local_datasource.providers.sources import fetch_stooq_daily
 
 
 FxKind = Literal["mid", "bochina", "usdcnh", "cross"]
@@ -136,19 +139,52 @@ def _query_yahoo_close(ticker: str, start_date: str | None, end_date: str | None
 def _finalize_close_series(
     df: pd.DataFrame, label: str, start_date: str | None, end_date: str | None
 ) -> pd.DataFrame:
-    """收盘价序列收尾:区间过滤 → 丢弃 close 缺失行 → 空表报错 → 升序(usdcnh/cross 共用)。"""
+    """收盘价序列收尾:区间过滤 → 丢弃 close 缺失行 → 空表报错 → 仅保留 date/close 升序(usdcnh/cross 共用)。"""
     df = filter_by_date(df, start_date, end_date)
     df = df.dropna(subset=["close"])  # 与 global_rates 一致:输出不残留 close 缺失行
     if df.empty:
         raise ValueError(f"{label} 在 {start_date or '最早'}~{end_date or '最新'} 区间无数据")
-    return df.sort_values("date").reset_index(drop=True)
+    return df[["date", "close"]].sort_values("date").reset_index(drop=True)
 
 
-def _query_usdcnh(start_date: str | None, end_date: str | None) -> pd.DataFrame:
+def _fetch_fx_close_routed(
+    dataset: str,
+    ticker: str,
+    label: str,
+    start_date: str | None,
+    end_date: str | None,
+) -> tuple[pd.DataFrame, str]:
+    stooq_sym = to_stooq_symbol(ticker, "fx")
+    candidates = [
+        SourceCandidate(
+            vendor="yahoo",
+            region="overseas",
+            fetcher=lambda: _query_yahoo_close(ticker, start_date, end_date),
+        ),
+        SourceCandidate(
+            vendor="stooq",
+            region="overseas",
+            fetcher=lambda: map_direct(
+                fetch_stooq_daily(stooq_sym, start_date, end_date),
+                "fx_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+    try:
+        res = get_router().fetch(dataset, candidates)
+    except ValueError as e:
+        raise ValueError(
+            f"{e}。该源在当前网络不可达,请检查网络/代理后重试"
+        ) from (e.__cause__ or e)
+    df = _finalize_close_series(res.df, label, start_date, end_date)
+    return df, res.format_label()
+
+
+def _query_usdcnh(start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
     """离岸人民币 USDCNH=X 日线:输出 date/close 升序。"""
-    return _finalize_close_series(
-        _query_yahoo_close(_USDCNH_TICKER, start_date, end_date), "usdcnh", start_date, end_date
-    )
+    return _fetch_fx_close_routed("fx_usdcnh", _USDCNH_TICKER, "usdcnh", start_date, end_date)
 
 
 def _normalize_pair(pair: str) -> str:
@@ -159,14 +195,12 @@ def _normalize_pair(pair: str) -> str:
     return s
 
 
-def _query_cross(pair: str | None, start_date: str | None, end_date: str | None) -> pd.DataFrame:
+def _query_cross(pair: str | None, start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
     """交叉盘 ``<PAIR>=X`` 日线:pair 归一为大写无分隔,输出 date/close 升序。"""
     if not pair or not str(pair).strip():
         raise ValueError("kind=cross 需提供 pair(如 'EUR/USD' 或 'EURUSD')")
     ticker = f"{_normalize_pair(pair)}=X"
-    return _finalize_close_series(
-        _query_yahoo_close(ticker, start_date, end_date), f"cross {ticker}", start_date, end_date
-    )
+    return _fetch_fx_close_routed("fx_cross", ticker, f"cross {ticker}", start_date, end_date)
 
 
 def query_fx(
@@ -195,18 +229,19 @@ def query_fx(
         ("symbol", symbol, "bochina"),
         ("pair", pair, "cross"),
     )
+    source_label: str | None = None
     if kind == "mid":
         df = _query_mid(currency, start_date, end_date)
     elif kind == "bochina":
         df = _query_bochina(symbol, start_date, end_date)
     elif kind == "usdcnh":
-        df = _query_usdcnh(start_date, end_date)
+        df, source_label = _query_usdcnh(start_date, end_date)
     else:
-        df = _query_cross(pair, start_date, end_date)
+        df, source_label = _query_cross(pair, start_date, end_date)
 
     if df.empty:
         raise ValueError(f"No data returned for fx kind={kind}")
-    file_path, summary = format_csv_output(df, file_path)
+    file_path, summary = format_csv_output(df, file_path, source_label=source_label)
     if kind == "mid":
         # mid 的数值是"100 外币"口径,summary 显式注明单位防止误读为 1 外币
         summary = f"{_MID_UNIT_LINE}\n{summary}"
