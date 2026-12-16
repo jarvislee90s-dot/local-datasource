@@ -1,0 +1,259 @@
+"""Offline unit tests for lightweight HTTP and lazy Baostock source adapters."""
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+
+from local_datasource.providers import sources
+
+
+def _make_response(*, json_data=None, text: str = "", status_code: int = 200):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.text = text
+    resp.json.return_value = json_data
+    resp.raise_for_status.return_value = None
+    return resp
+
+
+def test_fetch_tencent_http_daily_qfq_and_fallback(monkeypatch):
+    payload_qfq = {
+        "code": 0,
+        "data": {
+            "sh600519": {
+                "qfqday": [
+                    ["2026-01-05", "1500.0", "1510.0", "1520.0", "1490.0", "10000"],
+                    ["2026-01-06", "1510.0", "1530.0", "1535.0", "1505.0", "12000", {"extra": 1}],
+                ]
+            }
+        },
+    }
+    captured = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        captured["url"] = url
+        captured["params"] = params
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        return _make_response(json_data=payload_qfq)
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+
+    df = sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="qfq")
+
+    assert list(df.columns) == ["date", "open", "close", "high", "low", "volume"]
+    assert len(df) == 2
+    assert df.iloc[0]["date"] == "2026-01-05"
+    assert df.iloc[0]["open"] == 1500.0
+    assert df.iloc[1]["close"] == 1530.0
+    assert captured["headers"] == {"User-Agent": "Mozilla/5.0"}
+    assert captured["timeout"] == 15
+
+    # Fallback to "day" when "qfqday" is absent
+    payload_day = {
+        "code": 0,
+        "data": {
+            "sh600519": {
+                "day": [
+                    ["2026-01-05", "1500.0", "1510.0", "1520.0", "1490.0", "10000"],
+                ]
+            }
+        },
+    }
+    monkeypatch.setattr(sources.requests, "get", lambda *a, **kw: _make_response(json_data=payload_day))
+    df_fb = sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="qfq")
+    assert list(df_fb.columns) == ["date", "open", "close", "high", "low", "volume"]
+    assert len(df_fb) == 1
+    assert df_fb.iloc[0]["volume"] == 10000.0
+
+
+def test_fetch_tencent_http_min(monkeypatch):
+    payload = {
+        "code": 0,
+        "data": {
+            "sh600519": {
+                "m5": [
+                    ["202601050935", "1500.0", "1505.0", "1508.0", "1499.0", "500"],
+                    ["202601050940", "1505.0", "1512.0", "1515.0", "1504.0", "650"],
+                ]
+            }
+        },
+    }
+    captured = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        return _make_response(json_data=payload)
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+
+    df = sources.fetch_tencent_http_min("sh600519", freq="5")
+
+    assert list(df.columns) == ["datetime", "open", "close", "high", "low", "volume"]
+    assert len(df) == 2
+    assert df.iloc[0]["datetime"] == "2026-01-05 09:35:00"
+    assert df.iloc[1]["datetime"] == "2026-01-05 09:40:00"
+    assert df.iloc[1]["close"] == 1512.0
+    assert captured["headers"] == {"User-Agent": "Mozilla/5.0"}
+    assert captured["timeout"] == 15
+
+
+def test_fetch_sohu_http_daily(monkeypatch):
+    payload = [
+        {
+            "status": 0,
+            "hq": [
+                ["2026-01-06", "1510.00", "1530.00", "20.00", "1.32%", "1505.00", "1535.00", "12000", "18360.00", "0.10%"],
+                ["2026-01-05", "1500.00", "1510.00", "10.00", "0.67%", "1490.00", "1520.00", "10000", "15100.00", "0.08%"],
+            ],
+        }
+    ]
+    captured = {}
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        captured["params"] = params
+        return _make_response(json_data=payload)
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+
+    df = sources.fetch_sohu_http_daily("cn_600519", "2026-01-01", "2026-01-10")
+
+    assert list(df.columns) == ["date", "open", "close", "low", "high", "volume"]
+    assert len(df) == 2
+    assert list(df["date"]) == ["2026-01-05", "2026-01-06"]
+    assert df.iloc[0]["low"] == 1490.0
+    assert df.iloc[0]["high"] == 1520.0
+    assert df.iloc[1]["volume"] == 12000.0
+    assert captured["headers"] == {"User-Agent": "Mozilla/5.0"}
+    assert captured["timeout"] == 15
+
+
+def test_fetch_stooq_daily_csv_rate_limit_and_no_data(monkeypatch):
+    csv_text = (
+        "Date,Open,High,Low,Close,Volume\n"
+        "2026-01-05,220.0,225.0,219.0,224.0,50000000\n"
+        "2026-01-06,224.0,228.0,223.0,227.5,48000000\n"
+    )
+    monkeypatch.setattr(sources.requests, "get", lambda *a, **kw: _make_response(text=csv_text))
+
+    df = sources.fetch_stooq_daily("aapl.us", "2026-01-01", "2026-01-10")
+    assert list(df.columns) == ["date", "open", "high", "low", "close", "volume"]
+    assert len(df) == 2
+    assert df.iloc[0]["close"] == 224.0
+
+    # Rate limit text -> ConnectionError
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: _make_response(text="Exceeded the daily hits limit"),
+    )
+    with pytest.raises(ConnectionError, match="Exceeded|rate limit"):
+        sources.fetch_stooq_daily("aapl.us", "2026-01-01", "2026-01-10")
+
+    # No data -> empty DataFrame
+    monkeypatch.setattr(sources.requests, "get", lambda *a, **kw: _make_response(text="No data"))
+    df_empty = sources.fetch_stooq_daily("aapl.us", "2026-01-01", "2026-01-10")
+    assert isinstance(df_empty, pd.DataFrame)
+    assert df_empty.empty
+    assert list(df_empty.columns) == ["date", "open", "high", "low", "close", "volume"]
+
+
+def _make_fake_baostock(fields: list[str], rows: list[list[str]]):
+    state = {"logged_in": False, "logged_out": False, "query_calls": []}
+
+    class FakeResult:
+        def __init__(self):
+            self.error_code = "0"
+            self.error_msg = "success"
+            self.fields = fields
+            self._idx = -1
+
+        def next(self) -> bool:
+            self._idx += 1
+            return self._idx < len(rows)
+
+        def get_row_data(self) -> list[str]:
+            return rows[self._idx]
+
+    def login():
+        state["logged_in"] = True
+        return SimpleNamespace(error_code="0", error_msg="success")
+
+    def logout():
+        state["logged_out"] = True
+        return SimpleNamespace(error_code="0", error_msg="success")
+
+    def query_history_k_data_plus(code, fields_arg, start_date="", end_date="", frequency="d", adjustflag="3"):
+        state["query_calls"].append(
+            {
+                "code": code,
+                "fields": fields_arg,
+                "start_date": start_date,
+                "end_date": end_date,
+                "frequency": frequency,
+                "adjustflag": adjustflag,
+            }
+        )
+        return FakeResult()
+
+    fake_bs = SimpleNamespace(
+        login=login,
+        logout=logout,
+        query_history_k_data_plus=query_history_k_data_plus,
+    )
+    return fake_bs, state
+
+
+def test_fetch_baostock_daily(monkeypatch):
+    fake_bs, state = _make_fake_baostock(
+        fields=["date", "open", "high", "low", "close", "volume", "amount", "turn", "pctChg"],
+        rows=[
+            ["2026-01-05", "1500.0", "1520.0", "1490.0", "1510.0", "10000", "15100000", "0.10", "0.67"],
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "baostock", fake_bs)
+
+    df = sources.fetch_baostock_daily("sh.600519", start_date="2026-01-01", end_date="2026-01-10", adjust="qfq")
+
+    assert state["logged_in"] is True
+    assert state["logged_out"] is True
+    assert state["query_calls"][0]["code"] == "sh.600519"
+    assert state["query_calls"][0]["frequency"] == "d"
+    assert state["query_calls"][0]["adjustflag"] == "2"
+    assert list(df.columns) == ["date", "open", "high", "low", "close", "volume", "amount", "turn", "pctChg"]
+    assert df.iloc[0]["close"] == 1510.0
+
+
+def test_fetch_baostock_min(monkeypatch):
+    fake_bs, state = _make_fake_baostock(
+        fields=["time", "open", "high", "low", "close", "volume", "amount"],
+        rows=[
+            ["20260105093500000", "1500.0", "1508.0", "1499.0", "1505.0", "500", "752500"],
+            ["20260105094000000", "1505.0", "1515.0", "1504.0", "1512.0", "650", "982800"],
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "baostock", fake_bs)
+
+    df = sources.fetch_baostock_min(
+        "sh.600519",
+        freq="5",
+        start_date="2026-01-05",
+        end_date="2026-01-05",
+        adjust="none",
+    )
+
+    assert state["logged_in"] is True
+    assert state["logged_out"] is True
+    assert state["query_calls"][0]["frequency"] == "5"
+    assert state["query_calls"][0]["adjustflag"] == "3"
+    assert "datetime" in df.columns
+    assert "time" not in df.columns
+    assert list(df["datetime"]) == ["2026-01-05 09:35:00", "2026-01-05 09:40:00"]
+    assert df.iloc[1]["close"] == 1512.0
