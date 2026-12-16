@@ -143,3 +143,130 @@ def test_query_stock_min_integration():
         assert "Rows:" in summary
     finally:
         os.unlink(path)
+
+
+def test_query_stock_a_daily_falls_back_to_eastmoney_when_sina_fails(monkeypatch, tmp_path):
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail_sina(**kwargs):
+        raise ConnectionError("429")
+
+    em_df = pd.DataFrame({
+        "日期": ["2026-01-05", "2026-01-06"],
+        "开盘": [1500.0, 1510.0],
+        "收盘": [1505.0, 1520.0],
+        "最高": [1512.0, 1525.0],
+        "最低": [1495.0, 1508.0],
+        "成交量": [100, 200],
+    })
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail_sina)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", lambda **kwargs: em_df.copy())
+
+    out_path = str(tmp_path / "a_em.csv")
+    file_path, summary = query_stock("600519", market="a", start_date="2026-01-05", end_date="2026-01-06", file_path=out_path)
+    assert "Source: eastmoney (fallback)" in summary
+    df = pd.read_csv(file_path)
+    assert df["volume"].tolist() == [10000, 20000]
+
+
+def test_query_stock_a_daily_falls_back_to_yahoo_with_adj_note(monkeypatch, tmp_path):
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_tx", _fail)
+    monkeypatch.setattr(stock, "fetch_sohu_http_daily", _fail, raising=False)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail, raising=False)
+
+    yahoo_df = pd.DataFrame({
+        "date": ["2026-01-05", "2026-01-06"],
+        "open": [1500.0, 1510.0],
+        "high": [1515.0, 1525.0],
+        "low": [1495.0, 1505.0],
+        "close": [1510.0, 1520.0],
+        "adj close": [1510.0, 1520.0],
+        "volume": [100000, 120000],
+    })
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", lambda *args, **kwargs: yahoo_df.copy(), raising=False)
+
+    out_path = str(tmp_path / "a_yahoo.csv")
+    _, summary = query_stock("600519", market="a", start_date="2026-01-05", end_date="2026-01-06", file_path=out_path, adjust="qfq")
+    assert "Source: yahoo (fallback, adj≈qfq)" in summary
+
+
+def test_query_stock_a_min_blocked_by_preflight_guard_before_network(monkeypatch, tmp_path):
+    from local_datasource.providers import common
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    called = False
+
+    def _should_not_call(*args, **kwargs):
+        nonlocal called
+        called = True
+        return pd.DataFrame()
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _should_not_call)
+
+    with pytest.raises(ValueError, match="高频前置护栏"):
+        query_stock(
+            "600519",
+            market="a",
+            start_date="2025-01-01",
+            end_date="2026-01-01",
+            file_path=str(tmp_path / "min_guard.csv"),
+            period="min",
+            freq="1",
+        )
+    assert called is False
+
+
+def test_query_stock_hk_and_us_daily_fallback(monkeypatch, tmp_path):
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    hk_em_df = pd.DataFrame({
+        "日期": ["2026-01-05"],
+        "开盘": [400.0],
+        "收盘": [405.0],
+        "最高": [408.0],
+        "最低": [398.0],
+        "成交量": [1000000],
+    })
+    monkeypatch.setattr(stock.ak, "stock_hk_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_hk_hist_em", lambda **kwargs: hk_em_df.copy())
+
+    _, hk_summary = query_stock("00700", market="hk", start_date="2026-01-05", end_date="2026-01-05", file_path=str(tmp_path / "hk.csv"))
+    assert "Source: eastmoney (fallback)" in hk_summary
+
+    get_router().reset()
+    us_yahoo_df = pd.DataFrame({
+        "date": ["2026-01-05"],
+        "open": [220.0],
+        "high": [225.0],
+        "low": [219.0],
+        "close": [224.0],
+        "adj close": [224.0],
+        "volume": [5000000],
+    })
+    monkeypatch.setattr(stock.ak, "stock_us_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_us_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail, raising=False)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", lambda *args, **kwargs: us_yahoo_df.copy(), raising=False)
+
+    _, us_summary = query_stock("AAPL", market="us", start_date="2026-01-05", end_date="2026-01-05", file_path=str(tmp_path / "us.csv"))
+    assert "Source: yahoo (fallback" in us_summary

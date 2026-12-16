@@ -1,6 +1,6 @@
 """A 股 / 港股 / 美股行情数据 provider。
 
-通过 akshare 获取日线行情，按日期过滤后统一输出 CSV。
+通过 SourceRouter 调度多源故障切换与统一规范 schema 映射，输出 CSV。
 """
 from __future__ import annotations
 
@@ -15,13 +15,56 @@ import requests
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     fetch_tencent_minute,
-    filter_by_date,
+    fetch_yahoo_daily,
     require_minute_range,
     validate_period,
+)
+from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.schema import (
+    adjust_ohlc_by_adj_close,
+    guard_preflight_minute_span,
+    map_direct,
+    map_transform,
+    scale_volume_lots_to_shares,
+    to_baostock_symbol,
+    to_stooq_symbol,
+    to_yahoo_symbol,
+)
+from local_datasource.providers.sources import (
+    fetch_baostock_daily,
+    fetch_baostock_min,
+    fetch_sohu_http_daily,
+    fetch_stooq_daily,
+    fetch_tencent_http_daily,
+    fetch_tencent_http_min,
 )
 
 
 Market = Literal["a", "hk", "us"]
+
+_EM_CN_COLS: dict[str, str] = {
+    "日期": "date",
+    "开盘": "open",
+    "最高": "high",
+    "最低": "low",
+    "收盘": "close",
+    "成交量": "volume",
+    "成交额": "amount",
+    "振幅": "amplitude",
+    "涨跌幅": "pct_chg",
+    "涨跌额": "chg",
+    "换手率": "turnover",
+}
+
+_EM_MIN_COLS: dict[str, str] = {
+    "时间": "datetime",
+    "开盘": "open",
+    "最高": "high",
+    "最低": "low",
+    "收盘": "close",
+    "成交量": "volume",
+    "成交额": "amount",
+}
 
 
 def _normalize_a_code(ticker: str) -> str:
@@ -46,6 +89,315 @@ def _normalize_us_code(ticker: str) -> str:
     return ticker.upper()
 
 
+def _a_digits(symbol: str) -> str:
+    return re.sub(r"^(sh|sz|bj)", "", symbol, flags=re.IGNORECASE)
+
+
+def _yahoo_candidate(
+    symbol: str,
+    market: str,
+    start_date: str,
+    end_date: str,
+    adjust: str,
+) -> SourceCandidate:
+    yahoo_sym = to_yahoo_symbol(symbol, market)
+    yahoo_note = "adj≈qfq" if adjust == "qfq" else ("unadjusted" if adjust == "hfq" else None)
+    transforms = [adjust_ohlc_by_adj_close] if adjust == "qfq" else None
+
+    def _fetch() -> pd.DataFrame:
+        raw = fetch_yahoo_daily(
+            yahoo_sym,
+            start_date,
+            end_date,
+            ["date", "open", "high", "low", "close", "adj close", "volume"],
+        )
+        return map_transform(
+            raw,
+            "stock_daily",
+            transforms=transforms,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    return SourceCandidate(vendor="yahoo", region="overseas", fetcher=_fetch, note=yahoo_note)
+
+
+def _stooq_candidate(
+    symbol: str,
+    market: str,
+    start_date: str,
+    end_date: str,
+    adjust: str,
+) -> SourceCandidate:
+    stooq_sym = to_stooq_symbol(symbol, market)
+    stooq_note = "unadjusted" if adjust == "hfq" else None
+
+    def _fetch() -> pd.DataFrame:
+        raw = fetch_stooq_daily(stooq_sym, start_date, end_date)
+        return map_direct(raw, "stock_daily", start_date=start_date, end_date=end_date)
+
+    return SourceCandidate(vendor="stooq", region="overseas", fetcher=_fetch, note=stooq_note)
+
+
+def _query_stock_a_min(
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    file_path: str,
+    freq: str,
+) -> tuple[str, str]:
+    require_minute_range(start_date, end_date)
+    guard_preflight_minute_span(freq, start_date, end_date)
+
+    symbol = _normalize_a_code(ticker)
+    digits = _a_digits(symbol)
+    bs_sym = to_baostock_symbol(symbol)
+    freq_str = str(freq).lstrip("m")
+
+    candidates = [
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: fetch_tencent_minute(symbol, freq, start_date, end_date),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_transform(
+                ak.stock_zh_a_hist_min_em(
+                    symbol=digits,
+                    start_date=f"{start_date} 09:30:00",
+                    end_date=f"{end_date} 15:00:00",
+                    period=freq_str,
+                    adjust="",
+                ),
+                "stock_min",
+                rename=_EM_MIN_COLS,
+                transforms=[scale_volume_lots_to_shares],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=lambda: map_transform(
+                fetch_tencent_http_min(symbol, freq=freq_str),
+                "stock_min",
+                transforms=[scale_volume_lots_to_shares],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="baostock",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_baostock_min(bs_sym, freq=freq_str, start_date=start_date, end_date=end_date, adjust="none"),
+                "stock_min",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+    res = get_router().fetch("stock_a_min", candidates)
+    return format_csv_output(res.df, file_path, source_label=res.format_label())
+
+
+def _query_stock_a_daily(
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    start_fmt: str,
+    end_fmt: str,
+    adjust: str,
+) -> list[SourceCandidate]:
+    symbol = _normalize_a_code(ticker)
+    digits = _a_digits(symbol)
+    bs_sym = to_baostock_symbol(symbol)
+    em_adjust = "" if adjust == "none" else adjust
+    sohu_note = "unadjusted" if adjust != "none" else None
+
+    return [
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.stock_zh_a_hist_sina(symbol=symbol, start_date=start_fmt, end_date=end_fmt, adjust=adjust),
+                "stock_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_transform(
+                ak.stock_zh_a_hist_em(
+                    symbol=digits,
+                    period="daily",
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                    adjust=em_adjust,
+                ),
+                "stock_daily",
+                rename=_EM_CN_COLS,
+                transforms=[scale_volume_lots_to_shares],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=lambda: map_transform(
+                ak.stock_zh_a_hist_tx(
+                    symbol=symbol,
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                    adjust=em_adjust,
+                ),
+                "stock_daily",
+                transforms=[scale_volume_lots_to_shares],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="sohu",
+            region="cn",
+            fetcher=lambda: map_transform(
+                fetch_sohu_http_daily(f"cn_{digits}", start_date, end_date),
+                "stock_daily",
+                transforms=[scale_volume_lots_to_shares],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+            note=sohu_note,
+        ),
+        _yahoo_candidate(symbol, "a", start_date, end_date, adjust),
+        _stooq_candidate(symbol, "a", start_date, end_date, adjust),
+        SourceCandidate(
+            vendor="baostock",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_baostock_daily(bs_sym, start_date, end_date, adjust=adjust),
+                "stock_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+
+
+def _query_stock_hk_daily(
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    start_fmt: str,
+    end_fmt: str,
+    adjust: str,
+) -> list[SourceCandidate]:
+    symbol = _normalize_hk_code(ticker)
+    em_adjust = "" if adjust == "none" else adjust
+
+    return [
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.stock_hk_hist_sina(symbol=symbol),
+                "stock_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.stock_hk_hist_em(
+                    symbol=symbol,
+                    period="daily",
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                    adjust=em_adjust,
+                ),
+                "stock_daily",
+                rename=_EM_CN_COLS,
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_tencent_http_daily(f"hk{symbol}", start_date=start_date, end_date=end_date, adjust=adjust),
+                "stock_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        _yahoo_candidate(symbol, "hk", start_date, end_date, adjust),
+        _stooq_candidate(symbol, "hk", start_date, end_date, adjust),
+    ]
+
+
+def _query_stock_us_daily(
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    start_fmt: str,
+    end_fmt: str,
+    adjust: str,
+) -> list[SourceCandidate]:
+    symbol = _normalize_us_code(ticker)
+    em_adjust = "" if adjust == "none" else adjust
+
+    return [
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.stock_us_hist_sina(symbol=symbol),
+                "stock_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.stock_us_hist_em(
+                    symbol=symbol,
+                    period="daily",
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                    adjust=em_adjust,
+                ),
+                "stock_daily",
+                rename=_EM_CN_COLS,
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_tencent_http_daily(f"us{symbol}", start_date=start_date, end_date=end_date, adjust=adjust),
+                "stock_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        _yahoo_candidate(symbol, "us", start_date, end_date, adjust),
+        _stooq_candidate(symbol, "us", start_date, end_date, adjust),
+    ]
+
+
 def query_stock(
     ticker: str,
     market: Market,
@@ -65,40 +417,29 @@ def query_stock(
         end_date: 结束日期 ``YYYY-MM-DD``
         file_path: 输出 CSV 路径
         adjust: 复权方式(仅 daily),``qfq`` / ``hfq`` / ``none``
-        period: ``daily`` 默认 / ``min``(仅 A 股,腾讯源约 8 个交易日)
+        period: ``daily`` 默认 / ``min``(仅 A 股,多源故障切换)
         freq: 分钟粒度 1/5/15/30/60,默认 1
     """
     validate_period(period)
     if period == "min":
         if market != "a":
             raise ValueError("period=min 仅支持 A 股(腾讯源),港股/美股请用 period=daily")
-        require_minute_range(start_date, end_date)
-        symbol = _normalize_a_code(ticker)
-        df = fetch_tencent_minute(symbol, freq, start_date, end_date)
-        return format_csv_output(df, file_path)
+        return _query_stock_a_min(ticker, start_date, end_date, file_path, freq)
 
-    # akshare 部分接口需要 ``YYYYMMDD`` 格式的日期字符串
     start_fmt = datetime.strptime(start_date, "%Y-%m-%d").strftime("%Y%m%d")
     end_fmt = datetime.strptime(end_date, "%Y-%m-%d").strftime("%Y%m%d")
 
     if market == "a":
-        symbol = _normalize_a_code(ticker)
-        df = ak.stock_zh_a_hist_sina(symbol=symbol, start_date=start_fmt, end_date=end_fmt, adjust=adjust)
+        candidates = _query_stock_a_daily(ticker, start_date, end_date, start_fmt, end_fmt, adjust)
     elif market == "hk":
-        symbol = _normalize_hk_code(ticker)
-        df = ak.stock_hk_hist_sina(symbol=symbol)
-        df = filter_by_date(df, start_date, end_date)
+        candidates = _query_stock_hk_daily(ticker, start_date, end_date, start_fmt, end_fmt, adjust)
     elif market == "us":
-        symbol = _normalize_us_code(ticker)
-        df = ak.stock_us_hist_sina(symbol=symbol)
-        df = filter_by_date(df, start_date, end_date)
+        candidates = _query_stock_us_daily(ticker, start_date, end_date, start_fmt, end_fmt, adjust)
     else:
         raise ValueError(f"Unsupported market: {market}")
 
-    if df.empty:
-        raise ValueError(f"No data returned for {ticker} ({market}) between {start_date} and {end_date}")
-
-    return format_csv_output(df, file_path)
+    res = get_router().fetch(f"stock_{market}_daily", candidates)
+    return format_csv_output(res.df, file_path, source_label=res.format_label())
 
 
 def _resolve_via_sina(keyword: str) -> pd.DataFrame:
@@ -111,16 +452,13 @@ def _resolve_via_sina(keyword: str) -> pd.DataFrame:
 
     返回 DataFrame(代码,名称),无结果返回空 DataFrame。
     """
-    try:
-        r = requests.get(
-            "https://suggest3.sinajs.cn/suggest/type=",
-            params={"key": keyword},
-            timeout=10,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        r.encoding = "gbk"
-    except Exception:
-        return pd.DataFrame(columns=["代码", "名称"])
+    r = requests.get(
+        "https://suggest3.sinajs.cn/suggest/type=",
+        params={"key": keyword},
+        timeout=10,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    r.encoding = "gbk"
 
     m = re.search(r'suggestvalue="(.*)"', r.text, re.S)
     if not m or not m.group(1):
@@ -132,16 +470,12 @@ def _resolve_via_sina(keyword: str) -> pd.DataFrame:
         if not cand:
             continue
         parts = cand.split(",")
-        # parts[1]=类型, parts[2]=代码, parts[3]=带前缀代码, parts[4]=简称
         typ = parts[1] if len(parts) > 1 else ""
         prefix_code = parts[3] if len(parts) > 3 else ""
         name = parts[4] if len(parts) > 4 else ""
-        # 类型11(股票)直接取
         if typ == "11" and prefix_code and prefix_code not in seen:
             seen.add(prefix_code)
-            rows.append({"代码": re.sub(r"^(sh|sz)", "", prefix_code),
-                         "名称": name})
-        # 全称场景:从最后含 | 的关联字段提取 sh/sz+6位代码
+            rows.append({"代码": re.sub(r"^(sh|sz)", "", prefix_code), "名称": name})
         for field in parts:
             mm = re.search(r"\b(sh|sz)(\d{6})\|", field)
             if mm:
@@ -150,6 +484,14 @@ def _resolve_via_sina(keyword: str) -> pd.DataFrame:
                     seen.add(code)
                     rows.append({"代码": code, "名称": name})
     return pd.DataFrame(rows, columns=["代码", "名称"]) if rows else pd.DataFrame(columns=["代码", "名称"])
+
+
+def _resolve_via_eastmoney(keyword: str) -> pd.DataFrame:
+    df = ak.stock_zh_a_spot_em()
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["代码", "名称"])
+    mask = df["名称"].astype(str).str.contains(keyword, na=False, regex=False)
+    return df[mask][["代码", "名称"]].copy()
 
 
 def resolve_stock_code(keyword: str, file_path: str) -> tuple[str, str]:
@@ -166,15 +508,12 @@ def resolve_stock_code(keyword: str, file_path: str) -> tuple[str, str]:
     if not keyword:
         raise ValueError("resolve_stock_code requires keyword")
 
-    # 首选新浪
-    result = _resolve_via_sina(keyword)
-    if result.empty:
-        # 降级:akshare 全表按简称 contains
-        try:
-            df = ak.stock_zh_a_spot_em()
-            if not df.empty:
-                mask = df["名称"].astype(str).str.contains(keyword, na=False, regex=False)
-                result = df[mask][["代码", "名称"]].copy()
-        except Exception:
-            pass
-    return format_csv_output(result, file_path)
+    candidates = [
+        SourceCandidate(vendor="sina", region="cn", fetcher=lambda: _resolve_via_sina(keyword)),
+        SourceCandidate(vendor="eastmoney", region="cn", fetcher=lambda: _resolve_via_eastmoney(keyword)),
+    ]
+    try:
+        res = get_router().fetch("resolve_stock_code", candidates)
+        return format_csv_output(res.df, file_path, source_label=res.format_label())
+    except ValueError:
+        return format_csv_output(pd.DataFrame(columns=["代码", "名称"]), file_path)
