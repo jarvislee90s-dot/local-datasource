@@ -11,6 +11,8 @@ import akshare as ak
 import pandas as pd
 
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.schema import guard_preflight_minute_span
 
 
 CbKind = Literal["overview", "terms", "history", "issuer_finance"]
@@ -38,19 +40,37 @@ def _normalize_cb_code(code: str) -> str:
     raise ValueError(f"Invalid CB code: {code}")
 
 
-def _query_overview(keyword: str | None = None) -> pd.DataFrame:
-    """可转债一览(bond_cb_list_em),含转股溢价率/评级/规模。可选关键字过滤。"""
-    df = ak.bond_cb_list_em()
-    if df.empty:
-        raise ValueError("No convertible bond overview data")
+def _query_overview(keyword: str | None = None) -> tuple[pd.DataFrame, str]:
+    """可转债一览(东财主源 bond_cb_list_em -> 同花顺回退 bond_cb_list_ths)。可选关键字过滤。"""
+    candidates = [
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: ak.bond_cb_list_em(),
+        ),
+        SourceCandidate(
+            vendor="ths",
+            region="cn",
+            fetcher=lambda: ak.bond_cb_list_ths(),
+        ),
+    ]
+    res = get_router().fetch("cb_overview", candidates)
+    df = res.df
     if keyword:
+        bond_col = next((c for c in ("债券简称", "转债简称") if c in df.columns), None)
+        stock_col = next((c for c in ("正股简称", "股票简称") if c in df.columns), None)
+        if bond_col is None and stock_col is None:
+            raise ValueError(f"可转债一览列名不受支持(当前列: {list(df.columns)})")
         # 字面匹配(regex=False),避免用户关键字含正则元字符(如银行+)时报错
-        mask = df["债券简称"].astype(str).str.contains(keyword, na=False, regex=False) | \
-               df["正股简称"].astype(str).str.contains(keyword, na=False, regex=False)
+        mask = pd.Series(False, index=df.index)
+        if bond_col is not None:
+            mask = mask | df[bond_col].astype(str).str.contains(keyword, na=False, regex=False)
+        if stock_col is not None:
+            mask = mask | df[stock_col].astype(str).str.contains(keyword, na=False, regex=False)
         df = df[mask].copy()
         if df.empty:
             raise ValueError(f"No CB matched keyword: {keyword}")
-    return df
+    return df, res.format_label()
 
 
 def _query_terms() -> pd.DataFrame:
@@ -82,6 +102,7 @@ def _query_history(symbol: str, start_date: str, end_date: str, period: str) -> 
         df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
         return df[(df["date"] >= start_date) & (df["date"] <= end_date)].copy()
     elif period == "min":
+        guard_preflight_minute_span("5", start_date, end_date)
         df = ak.bond_cb_hist_min_em(
             symbol=code,
             start_date=f"{start_date} 00:00:00",
@@ -175,8 +196,9 @@ def query_convertible_bond(
     keyword: str | None = None,
 ) -> tuple[str, str]:
     """查询可转债数据并输出 CSV。"""
+    source_label: str | None = None
     if kind == "overview":
-        df = _query_overview(keyword=keyword)
+        df, source_label = _query_overview(keyword=keyword)
     elif kind == "terms":
         df = _query_terms()
     elif kind == "history":
@@ -193,4 +215,4 @@ def query_convertible_bond(
     if df.empty:
         raise ValueError(f"No data returned for CB kind={kind}")
 
-    return format_csv_output(df, file_path)
+    return format_csv_output(df, file_path, source_label=source_label)

@@ -27,6 +27,8 @@ from local_datasource.providers.common import (
     to_compact_date,
     validate_period,
 )
+from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.schema import guard_preflight_minute_span, map_direct
 
 
 FuturesKind = Literal["hist", "contracts"]
@@ -36,6 +38,12 @@ FuturesPeriod = Literal["daily", "min"]
 _MAIN_DAILY_COLUMNS = {
     "日期": "date", "开盘价": "open", "最高价": "high", "最低价": "low",
     "收盘价": "close", "成交量": "volume", "持仓量": "hold", "动态结算价": "settle",
+}
+
+# 东财期货日线中文列 → 与单合约一致的 8 列契约
+_EM_DAILY_COLUMNS = {
+    "时间": "date", "开盘": "open", "最高": "high", "最低": "low",
+    "收盘": "close", "成交量": "volume", "持仓量": "hold", "结算价": "settle",
 }
 
 # 品种前缀 → 交易所(kind=contracts 路由)。未收录品种报错提示补充映射。
@@ -85,9 +93,9 @@ def _exchange_of_variety(variety: str) -> str:
     raise ValueError(f"未识别品种: {variety}。已支持品种见 provider 映射表,可在 issue 中补充")
 
 
-def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -> pd.DataFrame:
+def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
     """日线:``IM0`` 走主连接口(全历史,自品种上市日或 2005-01-04 取较早),
-    其余走单合约全历史;两条路径输出同一组 8 列 date..settle(列名归一契约)。"""
+    其余走单合约多源路由(新浪主源 -> 东财回退);两条路径输出同一组 8 列 date..settle(列名归一契约)。"""
     if re.fullmatch(r"[A-Z]{1,2}0", code):
         df = ak.futures_main_sina(
             symbol=code,
@@ -98,17 +106,45 @@ def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -
             raise ValueError(f"No daily data for futures {code}")
         require_columns(df, list(_MAIN_DAILY_COLUMNS), "新浪 futures_main_sina")
         df = df.rename(columns=_MAIN_DAILY_COLUMNS)[list(_MAIN_DAILY_COLUMNS.values())]
-        date_col = "date"
-    else:
-        df = ak.futures_zh_daily_sina(symbol=code)
-        date_col = "date"
-    if df.empty:
-        raise ValueError(f"No daily data for futures {code}")
-    return filter_by_date(df, start_date, end_date, date_col=date_col)
+        return filter_by_date(df, start_date, end_date, date_col="date"), "sina"
+
+    start_fmt = to_compact_date(start_date) if start_date else "19700101"
+    end_fmt = to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d")
+    candidates = [
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.futures_zh_daily_sina(symbol=code),
+                "futures_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.futures_hist_em(
+                    symbol=code,
+                    period="daily",
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                ),
+                "futures_daily",
+                rename=_EM_DAILY_COLUMNS,
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+    res = get_router().fetch("futures_daily", candidates)
+    return res.df, res.format_label()
 
 
 def _query_hist_minute(code: str, freq: str, start_date: str, end_date: str) -> pd.DataFrame:
-    """分钟:新浪源约 4 个交易日,超覆盖由守卫报错(不静默降级)。"""
+    """分钟:先执行高频前置护栏,再走新浪源约 4 个交易日,超覆盖由守卫报错(不静默降级)。"""
+    guard_preflight_minute_span(freq, start_date, end_date)
     df = ak.futures_zh_min_sina(symbol=code, period=freq)
     guard_minute_depth(df, start_date, source="新浪")
     df = filter_by_datetime(df, start_date, end_date)
@@ -153,6 +189,7 @@ def query_futures(
         start_date/end_date: ``YYYY-MM-DD``
         trade_date: contracts 用,``YYYY-MM-DD``,默认今天
     """
+    source_label: str | None = None
     if kind == "contracts":
         variety = re.match(r"^[A-Za-z]+", str(symbol).strip())
         if not variety:
@@ -164,11 +201,12 @@ def query_futures(
         if period == "min":
             require_minute_range(start_date, end_date)
             df = _query_hist_minute(code, freq, start_date, end_date)
+            source_label = "sina"
         else:
-            df = _query_hist_daily(code, start_date, end_date)
+            df, source_label = _query_hist_daily(code, start_date, end_date)
     else:
         raise ValueError(f"Unsupported futures kind: {kind}, use 'hist' or 'contracts'")
 
     if df.empty:
         raise ValueError(f"No data returned for futures kind={kind}")
-    return format_csv_output(df, file_path)
+    return format_csv_output(df, file_path, source_label=source_label)

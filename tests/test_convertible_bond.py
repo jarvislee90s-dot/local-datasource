@@ -6,6 +6,14 @@ import pandas as pd
 import pytest
 
 from local_datasource.providers.convertible_bond import query_convertible_bond
+from local_datasource.providers.router import get_router
+
+
+@pytest.fixture(autouse=True)
+def _reset_router():
+    get_router().reset()
+    yield
+    get_router().reset()
 
 
 def test_normalize_cb_code_native():
@@ -196,3 +204,56 @@ def _tmp_csv():
     f = tempfile.NamedTemporaryFile(suffix=".csv", delete=False)
     f.close()
     return f.name
+
+
+def test_cb_overview_falls_back_to_ths(monkeypatch, tmp_path):
+    """可转债一览东财失败时回退到同花顺 bond_cb_list_ths，且关键字过滤正常。"""
+    from local_datasource.providers import convertible_bond as cb
+    get_router().reset()
+
+    def fail_em():
+        raise ConnectionError("blocked")
+
+    def fake_ths():
+        return pd.DataFrame({
+            "债券代码": ["110059", "128039"],
+            "债券简称": ["浦发转债", "宁德转债"],
+            "正股代码": ["600000", "300750"],
+            "正股简称": ["浦发银行", "宁德时代"],
+        })
+
+    monkeypatch.setattr(cb.ak, "bond_cb_list_em", fail_em)
+    monkeypatch.setattr(cb.ak, "bond_cb_list_ths", fake_ths)
+
+    file_path = str(tmp_path / "cb_overview.csv")
+    _, summary = query_convertible_bond(kind="overview", keyword="银行", file_path=file_path)
+    assert "Source: ths (fallback)" in summary
+    assert "Rows: 1" in summary
+    df = pd.read_csv(file_path, encoding="utf-8-sig")
+    assert len(df) == 1
+    assert df.loc[0, "债券简称"] == "浦发转债"
+
+
+def test_cb_history_min_preflight_guard_blocks_before_network(monkeypatch, tmp_path):
+    """可转债分钟 K 线跨度 1 年时应在调用 bond_cb_hist_min_em 前被高频前置护栏拦截。"""
+    from local_datasource.providers import convertible_bond as cb
+    get_router().reset()
+
+    called = False
+
+    def should_not_call(**kwargs):
+        nonlocal called
+        called = True
+        return pd.DataFrame()
+
+    monkeypatch.setattr(cb.ak, "bond_cb_hist_min_em", should_not_call)
+    with pytest.raises(ValueError, match="高频前置护栏"):
+        query_convertible_bond(
+            kind="history",
+            symbol="sz128039",
+            start_date="2025-01-01",
+            end_date="2026-01-01",
+            period="min",
+            file_path=str(tmp_path / "cb_min.csv"),
+        )
+    assert not called
