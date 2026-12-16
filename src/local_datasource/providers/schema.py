@@ -63,20 +63,20 @@ CANONICAL_SCHEMAS: dict[str, DatasetSchema] = {
     "futures_daily": DatasetSchema(
         name="futures_daily",
         time_col="date",
-        required_cols=("date", "open", "high", "low", "close", "volume"),
-        optional_cols=("open_interest", "settle"),
+        required_cols=("date", "open", "high", "low", "close", "volume", "hold", "settle"),
+        optional_cols=(),
     ),
     "fx_daily": DatasetSchema(
         name="fx_daily",
         time_col="date",
-        required_cols=("date", "open", "high", "low", "close"),
-        optional_cols=("volume",),
+        required_cols=("date", "close"),
+        optional_cols=("open", "high", "low", "volume"),
     ),
     "global_index_daily": DatasetSchema(
         name="global_index_daily",
         time_col="date",
-        required_cols=("date", "open", "high", "low", "close", "volume"),
-        optional_cols=(),
+        required_cols=("date", "open", "high", "low", "close"),
+        optional_cols=("volume",),
     ),
 }
 
@@ -140,7 +140,7 @@ def _get_schema(schema_name: str) -> DatasetSchema:
 
 
 def map_direct(
-    df: pd.DataFrame,
+    df: pd.DataFrame | None,
     schema_name: str,
     *,
     rename: dict[str, str] | None = None,
@@ -148,6 +148,8 @@ def map_direct(
     end_date: str | None = None,
 ) -> pd.DataFrame:
     """直接映射为规范 schema: 重命名 -> 必选列校验 -> 区间过滤 -> 升序排列 -> 核心列前置。"""
+    if df is None or df.empty:
+        return pd.DataFrame()
     schema = _get_schema(schema_name)
     out = df.copy()
     if rename:
@@ -172,7 +174,7 @@ def map_direct(
 
 
 def map_transform(
-    df: pd.DataFrame,
+    df: pd.DataFrame | None,
     schema_name: str,
     *,
     rename: dict[str, str] | None = None,
@@ -181,6 +183,8 @@ def map_transform(
     end_date: str | None = None,
 ) -> pd.DataFrame:
     """带转换的规范映射: 重命名 -> 依次执行 transforms -> 走 map_direct 校验与排序。"""
+    if df is None or df.empty:
+        return pd.DataFrame()
     out = df.copy()
     if rename:
         out = out.rename(columns=rename)
@@ -222,7 +226,7 @@ def adjust_ohlc_by_adj_close(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _split_a_symbol(code: str) -> tuple[str, str]:
+def _split_cn_symbol(code: str, market: str = "a") -> tuple[str, str]:
     raw = code.strip().lower()
     m = re.match(r"^(sh|sz|bj)\.?(\d{6})$", raw)
     if m:
@@ -232,6 +236,10 @@ def _split_a_symbol(code: str) -> tuple[str, str]:
         prefix = "sh" if m2.group(2) == "ss" else m2.group(2)
         return prefix, m2.group(1)
     if re.match(r"^\d{6}$", raw):
+        if market == "index":
+            if raw.startswith("399"):
+                return "sz", raw
+            return "sh", raw
         if raw.startswith(("6", "5")):
             return "sh", raw
         if raw.startswith(("0", "1", "2", "3")):
@@ -242,8 +250,8 @@ def _split_a_symbol(code: str) -> tuple[str, str]:
 
 def to_yahoo_symbol(code: str, market: str) -> str:
     mkt = market.strip().lower()
-    if mkt == "a":
-        prefix, digits = _split_a_symbol(code)
+    if mkt in ("a", "etf", "index"):
+        prefix, digits = _split_cn_symbol(code, mkt)
         suffix = {"sh": "SS", "sz": "SZ", "bj": "BJ"}[prefix]
         return f"{digits}.{suffix}"
     if mkt == "hk":
@@ -257,8 +265,13 @@ def to_yahoo_symbol(code: str, market: str) -> str:
 
 def to_stooq_symbol(code: str, market: str) -> str:
     mkt = market.strip().lower()
-    if mkt == "a":
-        _, digits = _split_a_symbol(code)
+    if mkt in ("a", "etf"):
+        _, digits = _split_cn_symbol(code, mkt)
+        return f"{digits}.cn"
+    if mkt == "index":
+        _, digits = _split_cn_symbol(code, mkt)
+        if digits == "000001":
+            return "^shc"
         return f"{digits}.cn"
     if mkt == "hk":
         raw = code.strip().lower().removeprefix("hk").removesuffix(".hk")
@@ -267,9 +280,14 @@ def to_stooq_symbol(code: str, market: str) -> str:
     if mkt == "us":
         raw = code.strip().lower().removesuffix(".us")
         return f"{raw}.us"
+    if mkt == "fx":
+        raw = code.strip().lower()
+        if raw.endswith("=x"):
+            raw = raw[:-2]
+        return raw
     raise ValueError(f"Unsupported market for Stooq symbol: {market}")
 
 
 def to_baostock_symbol(code: str) -> str:
-    prefix, digits = _split_a_symbol(code)
+    prefix, digits = _split_cn_symbol(code)
     return f"{prefix}.{digits}"

@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from local_datasource.providers.schema import (
+    CANONICAL_SCHEMAS,
     SchemaDriftError,
     adjust_ohlc_by_adj_close,
     ensure_volume_column,
@@ -104,3 +105,34 @@ def test_symbol_converters():
     assert to_stooq_symbol("AAPL", "us") == "aapl.us"
     assert to_baostock_symbol("sh600519") == "sh.600519"
     assert to_baostock_symbol("sz000001") == "sz.000001"
+
+
+def test_canonical_schema_required_cols_contracts():
+    assert CANONICAL_SCHEMAS["futures_daily"].required_cols == (
+        "date", "open", "high", "low", "close", "volume", "hold", "settle"
+    )
+    assert CANONICAL_SCHEMAS["fx_daily"].required_cols == ("date", "close")
+    assert CANONICAL_SCHEMAS["global_index_daily"].required_cols == (
+        "date", "open", "high", "low", "close"
+    )
+
+
+def test_map_empty_or_none_returns_empty_dataframe():
+    assert map_direct(pd.DataFrame(), "stock_daily").empty
+    assert map_direct(None, "stock_daily").empty  # type: ignore[arg-type]
+    assert map_transform(pd.DataFrame(), "stock_daily", transforms=[scale_volume_lots_to_shares]).empty
+    assert map_transform(None, "stock_daily", transforms=[scale_volume_lots_to_shares]).empty  # type: ignore[arg-type]
+
+
+def test_symbol_converters_extended_markets():
+    assert to_yahoo_symbol("sh000300", "index") == "000300.SS"
+    assert to_yahoo_symbol("sz399001", "index") == "399001.SZ"
+    assert to_yahoo_symbol("sh510300", "etf") == "510300.SS"
+
+    assert to_stooq_symbol("sh510300", "etf") == "510300.cn"
+    assert to_stooq_symbol("sh000001", "index") == "^shc"
+    assert to_stooq_symbol("000001", "index") == "^shc"
+    assert to_stooq_symbol("sh000300", "index") == "000300.cn"
+    assert to_stooq_symbol("sz399001", "index") == "399001.cn"
+    assert to_stooq_symbol("USDCNH=X", "fx") == "usdcnh"
+    assert to_stooq_symbol("eurusd", "fx") == "eurusd"
