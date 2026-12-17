@@ -99,7 +99,7 @@ def test_query_index_min_guard(monkeypatch, tmp_path):
 def test_query_index_min_happy(monkeypatch, tmp_path):
     from local_datasource.providers import common
     fake = pd.DataFrame({
-        "day": ["2026-08-26 09:31:00", "2026-08-27 09:31:00"],
+        "day": ["2026-08-26 09:31:00", "2026-08-27 15:00:00"],
         "open": [1.0, 1.1], "close": [1.0, 1.1],
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())

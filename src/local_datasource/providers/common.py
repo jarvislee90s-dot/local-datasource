@@ -99,15 +99,21 @@ def guard_minute_depth(
     dt_col: str = "datetime",
     source: str = "腾讯",
     end_date: str | None = None,
+    freq: str = "1",
 ) -> None:
-    """分钟深度守卫:校验原始分钟数据是否完整覆盖请求区间(前导缺日/同日起点截断/尾部缺段)。
+    """分钟深度守卫:校验原始分钟数据是否完整覆盖请求区间(前导缺日/同日起点截断/尾部缺段/已收盘尾日盘中截断)。
 
     - 前导缺日:[start_date, earliest_day) 含工作日(周一至周五)时报错;纯周末放行。
-    - 同日起点截断:earliest_day == start_date 且最早时间戳晚于 10:30:00 时报错
+    - 同日起点截断:按交易时段与粒度计算首日开盘首根最晚允许时间 ``09:30 + freq_min``
+      (1m->09:31, 5m->09:35, 15m->09:45, 30m->10:00, 60m->10:30);
+      earliest_day == start_date 且最早时间戳晚于该阈值时报错
       (若首日盘中停牌复牌,原始数据含前日记录 earliest_day < start_date,不会误报)。
-    - 尾部缺段:若传 end_date,取 effective_end = min(end_date, today);
-      latest_day < effective_end 且 (latest_day, effective_end] 含工作日时报错
-      (若后续还有交易日记录 latest_day > effective_end 或仅有周末,不误报)。
+    - 尾部缺段与已收盘尾日截断:若传 end_date,取 effective_end = min(end_date, today);
+      1) latest_day < effective_end 且 (latest_day, effective_end] 含工作日时报错;
+      2) 若 effective_end 已收盘(effective_end < today 或当前 >= 15:05:00),
+         且 latest_day == effective_end 且最晚时间戳早于 ``15:00 - freq_min``
+         (1m->14:59, 5m->14:55, 15m->14:45, 30m->14:30, 60m->14:00)时报错
+         (若盘中实时查询或原始数据含后续交易日记录 latest_day > effective_end,不误报)。
     - 空表不在此报错,由上层统一抛 No data。
     """
     if df.empty:
@@ -120,8 +126,22 @@ def guard_minute_depth(
     earliest_day = earliest_ts.strftime("%Y-%m-%d")
     latest_day = latest_ts.strftime("%Y-%m-%d")
 
+    try:
+        freq_min = int(str(freq).lstrip("m"))
+    except (TypeError, ValueError):
+        freq_min = 1
+    if freq_min not in (1, 5, 15, 30, 60):
+        freq_min = 1
+
+    first_bar_deadline = (
+        pd.Timestamp("2000-01-01 09:30:00") + pd.Timedelta(minutes=freq_min)
+    ).strftime("%H:%M:%S")
+    last_bar_floor = (
+        pd.Timestamp("2000-01-01 15:00:00") - pd.Timedelta(minutes=freq_min)
+    ).strftime("%H:%M:%S")
+
     # 检查 1: 前导缺日
-    if start_date < earliest_day:
+    if start_date[:10] < earliest_day:
         start_dt = pd.Timestamp(start_date[:10])
         earliest_dt = pd.Timestamp(earliest_day)
         gap_days = pd.date_range(start_dt, earliest_dt - pd.Timedelta(days=1), freq="D")
@@ -132,16 +152,17 @@ def guard_minute_depth(
             )
 
     # 检查 2: 同日起点截断
-    if earliest_day == start_date[:10] and earliest_ts.strftime("%H:%M:%S") > "10:30:00":
+    if earliest_day == start_date[:10] and earliest_ts.strftime("%H:%M:%S") > first_bar_deadline:
         raise CoverageError(
             f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
-            f"起点 {earliest_ts.strftime('%Y-%m-%d %H:%M:%S')} 晚于开盘早盘(疑似被截断),"
+            f"起点 {earliest_ts.strftime('%Y-%m-%d %H:%M:%S')} 晚于开盘首根允许时间 {first_bar_deadline}(疑似被截断),"
             f"请从 Wind/终端导出 Excel 提供补数"
         )
 
-    # 检查 3: 尾部缺段
+    # 检查 3: 尾部缺段 + 已收盘尾日盘中截断
     if end_date:
-        today = datetime.now().strftime("%Y-%m-%d")
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
         effective_end = min(end_date[:10], today)
         if latest_day < effective_end:
             tail_days = pd.date_range(
@@ -153,6 +174,20 @@ def guard_minute_depth(
                 raise CoverageError(
                     f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
                     f"尾部缺失至 {effective_end},请从 Wind/终端导出 Excel 提供补数"
+                )
+        else:
+            is_closed = (effective_end < today) or (
+                effective_end == today and now.strftime("%H:%M:%S") >= "15:05:00"
+            )
+            if (
+                is_closed
+                and latest_day == effective_end
+                and latest_ts.strftime("%H:%M:%S") < last_bar_floor
+            ):
+                raise CoverageError(
+                    f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
+                    f"尾日仅至 {latest_ts.strftime('%Y-%m-%d %H:%M:%S')} 早于收盘阈值 {last_bar_floor}(疑似被截断),"
+                    f"请从 Wind/终端导出 Excel 提供补数"
                 )
 
 
@@ -172,7 +207,7 @@ def fetch_tencent_minute(symbol: str, freq: str, start_date: str, end_date: str)
     """
     df = ak.stock_zh_a_hist_min_sina(symbol=symbol, period=freq, adjust="")
     df = df.rename(columns={"day": "datetime"})
-    guard_minute_depth(df, start_date, source="新浪", end_date=end_date)
+    guard_minute_depth(df, start_date, source="新浪", end_date=end_date, freq=freq)
     df = filter_by_datetime(df, start_date, end_date)
     if df.empty:
         raise ValueError(f"No minute data for {symbol} between {start_date} and {end_date}")

@@ -31,18 +31,14 @@ def _to_numeric(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     return df
 
 
-def fetch_tencent_http_daily(
+def _fetch_tencent_daily_segment(
     symbol: str,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    adjust: str = "qfq",
-) -> pd.DataFrame:
-    """从腾讯财经 HTTP 接口拉取日线数据。"""
-    cols = ["date", "open", "close", "high", "low", "volume"]
-    adj = (adjust or "none").lower()
-    adj_param = adj if adj in ("qfq", "hfq") else ""
-    start_str = start_date or ""
-    end_str = end_date or ""
+    start_str: str,
+    end_str: str,
+    adj_param: str,
+    cols: list[str],
+) -> tuple[pd.DataFrame, bool]:
+    """拉取腾讯日线单个窗口，返回 (DataFrame, 是否有有效行)。"""
     param = f"{symbol},day,{start_str},{end_str},640,{adj_param}"
 
     resp = requests.get(
@@ -55,21 +51,80 @@ def fetch_tencent_http_daily(
     payload = resp.json()
 
     symbol_data = (payload.get("data") or {}).get(symbol) or {}
-    if adj_param:
-        rows = symbol_data.get(f"{adj_param}day") or []
-        if not rows:
-            raise EmptySourceError(f"tencent 缺少 {adj_param}day 复权数据")
-    else:
-        rows = symbol_data.get("day") or []
+    expected_key = f"{adj_param}day" if adj_param else "day"
+    other_keys = [k for k in ("day", "qfqday", "hfqday") if k != expected_key]
+    rows = symbol_data.get(expected_key) or []
+
     if not rows:
-        return pd.DataFrame(columns=cols)
+        if any(symbol_data.get(k) for k in other_keys):
+            raise EmptySourceError(f"tencent 缺少 {expected_key} 数据(仅返回其他价格键)")
+        return pd.DataFrame(columns=cols), False
+
+    if len(rows) >= 640:
+        raise EmptySourceError(f"tencent 单段返回 {len(rows)} 条(>= 640 上限)，疑似被截断")
 
     parsed = [row[:6] for row in rows if isinstance(row, (list, tuple)) and len(row) >= 6]
     if not parsed:
-        return pd.DataFrame(columns=cols)
+        return pd.DataFrame(columns=cols), False
 
     df = pd.DataFrame(parsed, columns=cols)
     df = _to_numeric(df, ["open", "close", "high", "low", "volume"])
+    return df, True
+
+
+def fetch_tencent_http_daily(
+    symbol: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    adjust: str = "qfq",
+) -> pd.DataFrame:
+    """从腾讯财经 HTTP 接口拉取日线数据。"""
+    cols = ["date", "open", "close", "high", "low", "volume"]
+    adj = (adjust or "none").lower()
+    adj_param = adj if adj in ("qfq", "hfq") else ""
+
+    if start_date and end_date:
+        start_year = int(start_date[:4])
+        end_year = int(end_date[:4])
+        if end_year - start_year >= 2:
+            frames: list[pd.DataFrame] = []
+            seen_data = False
+            has_gap_after_data = False
+            for year in range(start_year, end_year + 1, 2):
+                seg_start = max(start_date[:10], f"{year}-01-01")
+                seg_end = min(end_date[:10], f"{year + 1}-12-31")
+                seg_df, has_rows = _fetch_tencent_daily_segment(
+                    symbol, seg_start, seg_end, adj_param, cols
+                )
+                if has_rows:
+                    if has_gap_after_data:
+                        raise EmptySourceError("tencent 多段拉取中存在缺失空段")
+                    seen_data = True
+                    frames.append(seg_df)
+                elif seen_data:
+                    has_gap_after_data = True
+
+            if not frames:
+                if adj_param:
+                    raise EmptySourceError(f"tencent 缺少 {adj_param}day 复权数据")
+                return pd.DataFrame(columns=cols)
+
+            df = pd.concat(frames, ignore_index=True)
+            df = (
+                df.drop_duplicates(subset=["date"], keep="last")
+                .sort_values("date")
+                .reset_index(drop=True)
+            )
+            df = filter_by_date(df, start_date=start_date, end_date=end_date, date_col="date")
+            return df.reset_index(drop=True)
+
+    df, has_rows = _fetch_tencent_daily_segment(
+        symbol, start_date or "", end_date or "", adj_param, cols
+    )
+    if not has_rows:
+        if adj_param:
+            raise EmptySourceError(f"tencent 缺少 {adj_param}day 复权数据")
+        return pd.DataFrame(columns=cols)
     if start_date or end_date:
         df = filter_by_date(df, start_date=start_date, end_date=end_date, date_col="date")
     return df.reset_index(drop=True)

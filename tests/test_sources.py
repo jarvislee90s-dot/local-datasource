@@ -356,3 +356,76 @@ def test_sources_requests_get_uses_configured_timeout(monkeypatch):
     monkeypatch.setattr(sources, "load_config", lambda: Config(routing=RoutingConfig(timeout_seconds=0)), raising=False)
     sources.fetch_stooq_daily("aapl.us", "2026-01-01", "2026-01-10")
     assert captured_timeouts == [15.0]
+
+
+def test_fetch_tencent_http_daily_5y_paginates_by_2y_windows(monkeypatch):
+    """5 年长区间按 2 年窗口分段拉取并合并，无 640 条截断。"""
+    from local_datasource.providers.router import EmptySourceError
+
+    calls: list[str] = []
+
+    def _gen_rows(start_dt: str, count: int) -> list[list[str]]:
+        dates = pd.bdate_range(start_dt, periods=count)
+        return [
+            [d.strftime("%Y-%m-%d"), "100.0", "101.0", "102.0", "99.0", "1000"]
+            for d in dates
+        ]
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        calls.append(param)
+        parts = param.split(",")
+        seg_start = parts[2]
+        if seg_start == "2022-01-01":
+            rows = _gen_rows("2022-01-04", 490)
+        elif seg_start == "2024-01-01":
+            rows = _gen_rows("2024-01-02", 490)
+        elif seg_start == "2026-01-01":
+            rows = _gen_rows("2026-01-05", 220)
+        else:
+            rows = []
+        return _make_response(json_data={"code": 0, "data": {"sh600519": {"qfqday": rows}}})
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+
+    df = sources.fetch_tencent_http_daily("sh600519", "2022-01-01", "2026-12-15", adjust="qfq")
+
+    assert len(calls) == 3
+    assert calls[0] == "sh600519,day,2022-01-01,2023-12-31,640,qfq"
+    assert calls[1] == "sh600519,day,2024-01-01,2025-12-31,640,qfq"
+    assert calls[2] == "sh600519,day,2026-01-01,2026-12-15,640,qfq"
+    assert len(df) == 1200
+    assert df["date"].iloc[0].startswith("2022-")
+    assert df["date"].is_monotonic_increasing
+
+    # 单段返回 >= 640 条说明仍被上限截断 → 抛 EmptySourceError
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: _make_response(
+            json_data={"code": 0, "data": {"sh600519": {"qfqday": _gen_rows("2022-01-04", 640)}}}
+        ),
+    )
+    with pytest.raises(EmptySourceError, match="640"):
+        sources.fetch_tencent_http_daily("sh600519", "2022-01-01", "2026-12-15", adjust="qfq")
+
+
+def test_fetch_tencent_http_daily_none_adjust_rejects_qfqday_only(monkeypatch):
+    """adjust='none' 只认 day；响应只有 qfqday=70 无 day 时抛 EmptySourceError，绝不返回 70。"""
+    from local_datasource.providers.router import EmptySourceError
+
+    payload_only_qfq = {
+        "code": 0,
+        "data": {
+            "sh600519": {
+                "qfqday": [["2026-01-05", "70.0", "70.0", "71.0", "69.0", "100"]],
+            }
+        },
+    }
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: _make_response(json_data=payload_only_qfq),
+    )
+    with pytest.raises(EmptySourceError, match="day"):
+        sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="none")

@@ -169,7 +169,7 @@ def _query_stock_a_min(
         if raw is not None and not raw.empty:
             raw = raw.rename(columns=_EM_MIN_COLS)
             if "datetime" in raw.columns:
-                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财", end_date=end_date)
+                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财", end_date=end_date, freq=freq)
         return map_transform(
             raw,
             "stock_min",
@@ -181,7 +181,7 @@ def _query_stock_a_min(
     def _fetch_tx_min() -> pd.DataFrame:
         raw = fetch_tencent_http_min(symbol, freq=freq_str)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯", end_date=end_date)
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯", end_date=end_date, freq=freq)
         return map_transform(
             raw,
             "stock_min",
@@ -193,7 +193,7 @@ def _query_stock_a_min(
     def _fetch_bs_min() -> pd.DataFrame:
         raw = fetch_baostock_min(bs_sym, freq=freq_str, start_date=start_date, end_date=end_date, adjust="none")
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="Baostock", end_date=end_date)
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="Baostock", end_date=end_date, freq=freq)
         return map_direct(
             raw,
             "stock_min",
@@ -240,34 +240,17 @@ def _query_stock_a_daily(
     bs_sym = to_baostock_symbol(symbol)
     em_adjust = "" if adjust == "none" else adjust
 
-    if adjust in ("qfq", "hfq"):
-        tencent_candidate = SourceCandidate(
-            vendor="tencent",
-            region="cn",
-            fetcher=lambda: map_transform(
-                fetch_tencent_http_daily(symbol, start_date=start_date, end_date=end_date, adjust=adjust),
-                "stock_daily",
-                transforms=[scale_volume_lots_to_shares],
-                start_date=start_date,
-                end_date=end_date,
-            ),
-        )
-    else:
-        tencent_candidate = SourceCandidate(
-            vendor="tencent",
-            region="cn",
-            fetcher=lambda: map_direct(
-                ak.stock_zh_a_hist_tx(
-                    symbol=symbol,
-                    start_date=start_fmt,
-                    end_date=end_fmt,
-                    adjust="",
-                ),
-                "stock_daily",
-                start_date=start_date,
-                end_date=end_date,
-            ),
-        )
+    tencent_candidate = SourceCandidate(
+        vendor="tencent",
+        region="cn",
+        fetcher=lambda: map_transform(
+            fetch_tencent_http_daily(symbol, start_date=start_date, end_date=end_date, adjust=adjust),
+            "stock_daily",
+            transforms=[scale_volume_lots_to_shares],
+            start_date=start_date,
+            end_date=end_date,
+        ),
+    )
 
     candidates: list[SourceCandidate | None] = [
         SourceCandidate(

@@ -153,7 +153,7 @@ def test_fetch_tencent_minute_renames_and_filters(monkeypatch, tmp_path):
     from local_datasource.providers import common
 
     fake = pd.DataFrame({
-        "day": ["2026-08-25 09:31:00", "2026-08-26 09:31:00"],
+        "day": ["2026-08-25 09:31:00", "2026-08-26 15:00:00"],
         "open": [1.0, 1.1], "close": [1.0, 1.1],
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
@@ -190,13 +190,50 @@ def test_guard_minute_depth_same_day_truncation_and_tail_gap():
 
     # 周末尾部放行: 12-11(周五) ~ 12-13(周日)
     df_wknd = pd.DataFrame({"datetime": ["2026-12-07 09:35:00", "2026-12-11 15:00:00"]})
-    guard_minute_depth(df_wknd, "2026-12-07", end_date="2026-12-13")
+    guard_minute_depth(df_wknd, "2026-12-07", end_date="2026-12-13", freq="5")
 
     # 首日上午停牌且 8-9 日停牌/休市: 原始数据含 12-04 和 12-10
     df_halt = pd.DataFrame({
         "datetime": ["2026-12-04 15:00:00", "2026-12-07 13:05:00", "2026-12-10 09:35:00"]
     })
     guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09")
+
+
+def test_guard_minute_depth_session_boundaries_and_intraday_live(monkeypatch):
+    """按交易时段+粒度校验首尾，盘中实时查询不误报。"""
+    from datetime import datetime as real_datetime
+    from local_datasource.providers import common
+    from local_datasource.providers.common import CoverageError
+
+    # freq="5" 首日 10:25:00 > 09:35:00 → CoverageError
+    df_late_start = pd.DataFrame({
+        "datetime": ["2026-12-07 10:25:00", "2026-12-09 15:00:00"]
+    })
+    with pytest.raises(CoverageError, match="补数"):
+        guard_minute_depth(df_late_start, "2026-12-07", end_date="2026-12-09", freq="5")
+
+    # freq="5" 已收盘尾日只到 09:35:00 < 14:55:00 → CoverageError
+    df_early_tail = pd.DataFrame({
+        "datetime": ["2026-12-07 09:35:00", "2026-12-08 15:00:00", "2026-12-09 09:35:00"]
+    })
+    with pytest.raises(CoverageError, match="补数"):
+        guard_minute_depth(df_early_tail, "2026-12-07", end_date="2026-12-09", freq="5")
+
+    # 盘中实时查询: end_date == today 且当前时间 10:30:00，数据到 10:25:00 → 放行
+    class FakeDatetime:
+        @classmethod
+        def now(cls):
+            return real_datetime(2026, 12, 9, 10, 30, 0)
+
+        @classmethod
+        def strptime(cls, *args, **kwargs):
+            return real_datetime.strptime(*args, **kwargs)
+
+    monkeypatch.setattr(common, "datetime", FakeDatetime)
+    df_live = pd.DataFrame({
+        "datetime": ["2026-12-07 09:35:00", "2026-12-08 15:00:00", "2026-12-09 10:25:00"]
+    })
+    guard_minute_depth(df_live, "2026-12-07", end_date="2026-12-09", freq="5")
 
 
 def test_fetch_yahoo_daily_passes_configured_timeout_and_raises_empty_source_error(monkeypatch):
