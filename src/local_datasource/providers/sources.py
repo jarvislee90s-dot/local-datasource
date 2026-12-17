@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import io
+from datetime import datetime
+
 import pandas as pd
 import requests
 
 from local_datasource.config import load_config
-from local_datasource.providers.common import filter_by_date
+from local_datasource.providers.common import filter_by_date, is_cn_trading_day
 from local_datasource.providers.router import EmptySourceError
 from local_datasource.providers.schema import SchemaDriftError
 
@@ -88,22 +90,25 @@ def fetch_tencent_http_daily(
         start_year = int(start_date[:4])
         end_year = int(end_date[:4])
         if end_year - start_year >= 2:
+            today = datetime.now().strftime("%Y-%m-%d")
             frames: list[pd.DataFrame] = []
-            seen_data = False
-            has_gap_after_data = False
             for year in range(start_year, end_year + 1, 2):
                 seg_start = max(start_date[:10], f"{year}-01-01")
                 seg_end = min(end_date[:10], f"{year + 1}-12-31")
+                if seg_start > today:
+                    continue
+                seg_end_eff = min(seg_end, today)
+                has_trading_day = any(
+                    is_cn_trading_day(d)
+                    for d in pd.date_range(seg_start, seg_end_eff, freq="D")
+                )
                 seg_df, has_rows = _fetch_tencent_daily_segment(
                     symbol, seg_start, seg_end, adj_param, cols
                 )
                 if has_rows:
-                    if has_gap_after_data:
-                        raise EmptySourceError("tencent 多段拉取中存在缺失空段")
-                    seen_data = True
                     frames.append(seg_df)
-                elif seen_data:
-                    has_gap_after_data = True
+                elif has_trading_day:
+                    raise EmptySourceError(f"tencent 分段 {seg_start}~{seg_end} 缺失数据")
 
             if not frames:
                 if adj_param:

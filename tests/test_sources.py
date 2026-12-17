@@ -410,6 +410,32 @@ def test_fetch_tencent_http_daily_5y_paginates_by_2y_windows(monkeypatch):
         sources.fetch_tencent_http_daily("sh600519", "2022-01-01", "2026-12-15", adjust="qfq")
 
 
+def test_fetch_tencent_http_daily_5y_rejects_empty_trailing_segment(monkeypatch):
+    """5 年请求中前两段正常、最后一段(2026)返回空 → 抛 EmptySourceError，绝不静默成功。"""
+    from local_datasource.providers.router import EmptySourceError
+
+    def _gen_rows(start_dt: str, count: int) -> list[list[str]]:
+        dates = pd.bdate_range(start_dt, periods=count)
+        return [
+            [d.strftime("%Y-%m-%d"), "100.0", "101.0", "102.0", "99.0", "1000"]
+            for d in dates
+        ]
+
+    def fake_get_empty_tail(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        seg_start = param.split(",")[2]
+        if seg_start in ("2022-01-01", "2024-01-01"):
+            rows = _gen_rows(seg_start, 490)
+        else:
+            rows = []
+        return _make_response(json_data={"code": 0, "data": {"sh600519": {"qfqday": rows}}})
+
+    monkeypatch.setattr(sources.requests, "get", fake_get_empty_tail)
+
+    with pytest.raises(EmptySourceError, match="缺失数据"):
+        sources.fetch_tencent_http_daily("sh600519", "2022-01-01", "2026-12-15", adjust="qfq")
+
+
 def test_fetch_tencent_http_daily_none_adjust_rejects_qfqday_only(monkeypatch):
     """adjust='none' 只认 day；响应只有 qfqday=70 无 day 时抛 EmptySourceError，绝不返回 70。"""
     from local_datasource.providers.router import EmptySourceError

@@ -52,6 +52,39 @@ def clear_yf_shared_errors(ticker: str) -> None:
         errors.pop(ticker.upper(), None)
 
 
+def _is_yf_rate_limit_error(err_str: str | None) -> bool:
+    if not err_str:
+        return False
+    lower = err_str.lower()
+    return any(kw in lower for kw in _YF_RATE_LIMIT_KEYWORDS)
+
+
+def download_yahoo_with_errors(ticker: str, **kwargs) -> tuple[pd.DataFrame | None, str | None]:
+    """调用 yfinance 下载单标的，同时捕获真实 SDK 的 ctx.errors 或单测 mock 的 shared._ERRORS。"""
+    import yfinance.multi as ym
+
+    if yf.download is ym.download:
+        ctx = ym._DownloadCtx()
+        df = ym._download_impl(ctx, ticker, **kwargs)
+        raw_err = ctx.errors.get(ticker.upper()) or ctx.errors.get(ticker)
+        err = str(raw_err) if raw_err else None
+        return df, err
+
+    clear_yf_shared_errors(ticker)
+    df = yf.download(ticker, **kwargs)
+    err: str | None = None
+    try:
+        from yfinance import shared
+    except ImportError:
+        shared = None
+    errors = getattr(shared, "_ERRORS", None) if shared is not None else None
+    if isinstance(errors, dict):
+        raw_err = errors.get(ticker) or errors.get(ticker.upper())
+        if raw_err:
+            err = str(raw_err)
+    return df, err
+
+
 def raise_if_yf_rate_limited(ticker: str) -> None:
     """检查 yfinance.shared._ERRORS，若命中限流或网络故障特征则抛 UpstreamRateLimitError。"""
     try:
@@ -65,8 +98,7 @@ def raise_if_yf_rate_limited(ticker: str) -> None:
     if not err:
         return
     err_str = str(err)
-    lower = err_str.lower()
-    if any(kw in lower for kw in _YF_RATE_LIMIT_KEYWORDS):
+    if _is_yf_rate_limit_error(err_str):
         raise UpstreamRateLimitError(
             f"Yahoo Finance({ticker})限流/网络故障: {err_str}。该源在当前网络不可达,请检查网络/代理后重试"
         )
@@ -146,6 +178,36 @@ def require_minute_range(start_date: str | None, end_date: str | None) -> None:
         raise ValueError("period=min 需提供 start_date 与 end_date(分钟深度有限,用于覆盖校验)")
 
 
+# 上交所/深交所官方休市日历（2025-2026）
+_CN_MARKET_HOLIDAYS: frozenset[str] = frozenset({
+    # 2025 年
+    "2025-01-01",
+    "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31",
+    "2025-02-01", "2025-02-02", "2025-02-03", "2025-02-04",
+    "2025-04-04",
+    "2025-05-01", "2025-05-02", "2025-05-03", "2025-05-04", "2025-05-05",
+    "2025-06-02",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-04",
+    "2025-10-05", "2025-10-06", "2025-10-07", "2025-10-08",
+    # 2026 年（上交所 2025-12-22 公告）
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19",
+    "2026-02-20", "2026-02-21", "2026-02-22", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04",
+    "2026-10-05", "2026-10-06", "2026-10-07",
+})
+
+
+def is_cn_trading_day(day: str | pd.Timestamp) -> bool:
+    """判断给定日期是否为 A 股交易日（非周末且不在官方休市日历内）。"""
+    ts = pd.Timestamp(day)
+    return ts.weekday() < 5 and ts.strftime("%Y-%m-%d") not in _CN_MARKET_HOLIDAYS
+
+
 def guard_minute_depth(
     df: pd.DataFrame,
     start_date: str,
@@ -153,29 +215,26 @@ def guard_minute_depth(
     source: str = "腾讯",
     end_date: str | None = None,
     freq: str = "1",
+    suspended_days: set[str] | None = None,
 ) -> None:
-    """分钟深度守卫:校验原始分钟数据是否完整覆盖请求区间(前导缺日/同日起点截断/尾部缺段/已收盘尾日盘中截断)。
+    """分钟深度守卫:按官方交易日历逐交易日校验覆盖完整性与开/收盘时段。
 
-    - 前导缺日:[start_date, earliest_day) 含工作日(周一至周五)时报错;纯周末放行。
-    - 同日起点截断:按交易时段与粒度计算首日开盘首根最晚允许时间 ``09:30 + freq_min``
-      (1m->09:31, 5m->09:35, 15m->09:45, 30m->10:00, 60m->10:30);
-      earliest_day == start_date 且最早时间戳晚于该阈值时报错
-      (若首日盘中停牌复牌,原始数据含前日记录 earliest_day < start_date,不会误报)。
-    - 尾部缺段与已收盘尾日截断:若传 end_date,取 effective_end = min(end_date, today);
-      1) latest_day < effective_end 且 (latest_day, effective_end] 含工作日时报错;
-      2) 若 effective_end 已收盘(effective_end < today 或当前 >= 15:05:00),
-         且 latest_day == effective_end 且最晚时间戳早于 ``15:00 - freq_min``
-         (1m->14:59, 5m->14:55, 15m->14:45, 30m->14:30, 60m->14:00)时报错
-         (若盘中实时查询或原始数据含后续交易日记录 latest_day > effective_end,不误报)。
+    - 缺日检查:覆盖前导/中间/尾部所有期望交易日(排除周末、官方休市及调用方传入的 suspended_days 独立停牌证据)。
+    - 逐日交易时段开/收盘检查:
+      - 开盘首根:当日最早时间戳不得晚于 ``09:30 + freq_min``;
+      - 收盘末根(当传入 end_date 且该日已收盘时):当日最晚时间戳不得早于 ``15:00 - freq_min``。
     - 空表不在此报错,由上层统一抛 No data。
     """
     if df.empty:
         return
     times = pd.to_datetime(df[dt_col])
-    earliest_ts = times.min()
-    latest_ts = times.max()
-    if pd.isna(earliest_ts) or pd.isna(latest_ts):
+    valid_times = times.dropna()
+    if valid_times.empty:
         return
+    day_series = times.dt.strftime("%Y-%m-%d")
+    actual_days = set(day_series.dropna())
+    earliest_ts = valid_times.min()
+    latest_ts = valid_times.max()
     earliest_day = earliest_ts.strftime("%Y-%m-%d")
     latest_day = latest_ts.strftime("%Y-%m-%d")
 
@@ -193,53 +252,48 @@ def guard_minute_depth(
         pd.Timestamp("2000-01-01 15:00:00") - pd.Timedelta(minutes=freq_min)
     ).strftime("%H:%M:%S")
 
-    # 检查 1: 前导缺日
-    if start_date[:10] < earliest_day:
-        start_dt = pd.Timestamp(start_date[:10])
-        earliest_dt = pd.Timestamp(earliest_day)
-        gap_days = pd.date_range(start_dt, earliest_dt - pd.Timedelta(days=1), freq="D")
-        if any(d.weekday() < 5 for d in gap_days):
-            raise CoverageError(
-                f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
-                f"更早区间请从 Wind/终端导出 Excel 提供补数"
-            )
+    start_str = start_date[:10]
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    if end_date:
+        effective_end = min(end_date[:10], today)
+    else:
+        effective_end = max(start_str, latest_day)
 
-    # 检查 2: 同日起点截断
-    if earliest_day == start_date[:10] and earliest_ts.strftime("%H:%M:%S") > first_bar_deadline:
+    if start_str > effective_end:
+        return
+
+    suspended = suspended_days or set()
+    expected_days = [
+        d.strftime("%Y-%m-%d")
+        for d in pd.date_range(start_str, effective_end, freq="D")
+        if is_cn_trading_day(d) and d.strftime("%Y-%m-%d") not in suspended
+    ]
+
+    # 1. 缺日检查（前导/中间/尾部全部覆盖）
+    missing_days = [d for d in expected_days if d not in actual_days]
+    if missing_days:
         raise CoverageError(
-            f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
-            f"起点 {earliest_ts.strftime('%Y-%m-%d %H:%M:%S')} 晚于开盘首根允许时间 {first_bar_deadline}(疑似被截断),"
-            f"请从 Wind/终端导出 Excel 提供补数"
+            f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
+            f"缺失交易日 {missing_days[:5]}, 请从 Wind/终端导出 Excel 提供补数"
         )
 
-    # 检查 3: 尾部缺段 + 已收盘尾日盘中截断
-    if end_date:
-        now = datetime.now()
-        today = now.strftime("%Y-%m-%d")
-        effective_end = min(end_date[:10], today)
-        if latest_day < effective_end:
-            tail_days = pd.date_range(
-                pd.Timestamp(latest_day) + pd.Timedelta(days=1),
-                pd.Timestamp(effective_end),
-                freq="D",
+    # 2. 逐日交易时段开/收盘检查
+    for d in expected_days:
+        day_times = times[day_series == d]
+        day_first = day_times.min()
+        if day_first.strftime("%H:%M:%S") > first_bar_deadline:
+            raise CoverageError(
+                f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
+                f"{d} 起点 {day_first.strftime('%Y-%m-%d %H:%M:%S')} 晚于开盘首根允许时间 {first_bar_deadline}(疑似被截断), "
+                f"请从 Wind/终端导出 Excel 提供补数"
             )
-            if any(d.weekday() < 5 for d in tail_days):
+        if end_date and (d < today or (d == today and now.strftime("%H:%M:%S") >= "15:05:00")):
+            day_last = day_times.max()
+            if day_last.strftime("%H:%M:%S") < last_bar_floor:
                 raise CoverageError(
-                    f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
-                    f"尾部缺失至 {effective_end},请从 Wind/终端导出 Excel 提供补数"
-                )
-        else:
-            is_closed = (effective_end < today) or (
-                effective_end == today and now.strftime("%H:%M:%S") >= "15:05:00"
-            )
-            if (
-                is_closed
-                and latest_day == effective_end
-                and latest_ts.strftime("%H:%M:%S") < last_bar_floor
-            ):
-                raise CoverageError(
-                    f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
-                    f"尾日仅至 {latest_ts.strftime('%Y-%m-%d %H:%M:%S')} 早于收盘阈值 {last_bar_floor}(疑似被截断),"
+                    f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
+                    f"{d} 尾盘仅至 {day_last.strftime('%Y-%m-%d %H:%M:%S')} 早于收盘阈值 {last_bar_floor}(疑似被截断), "
                     f"请从 Wind/终端导出 Excel 提供补数"
                 )
 
@@ -290,15 +344,17 @@ def fetch_yahoo_daily(
         kwargs["end"] = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     else:
         kwargs["period"] = "max"
-    clear_yf_shared_errors(ticker)
     try:
-        df = yf.download(ticker, **kwargs)
+        df, err = download_yahoo_with_errors(ticker, **kwargs)
     except Exception as e:  # noqa: BLE001 - Yahoo 限流/断网时异常类型不定,统一报网络指引
         raise ValueError(
             f"Yahoo Finance({ticker})请求失败: {e}。该源在当前网络不可达,请检查网络/代理后重试"
         ) from e
     if df is None or df.empty:
-        raise_if_yf_rate_limited(ticker)
+        if _is_yf_rate_limit_error(err):
+            raise UpstreamRateLimitError(
+                f"Yahoo Finance({ticker})限流/网络故障: {err}。该源在当前网络不可达,请检查网络/代理后重试"
+            )
         raise EmptySourceError(
             f"Yahoo Finance({ticker})返回空数据。该源在当前网络不可达(或代码无数据),"
             f"请检查网络/代理后重试"

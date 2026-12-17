@@ -99,13 +99,13 @@ def test_query_index_min_guard(monkeypatch, tmp_path):
 def test_query_index_min_happy(monkeypatch, tmp_path):
     from local_datasource.providers import common
     fake = pd.DataFrame({
-        "day": ["2026-08-26 09:31:00", "2026-08-27 15:00:00"],
-        "open": [1.0, 1.1], "close": [1.0, 1.1],
+        "day": ["2026-08-26 09:31:00", "2026-08-27 09:31:00", "2026-08-27 15:00:00"],
+        "open": [1.0, 1.05, 1.1], "close": [1.0, 1.05, 1.1],
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     _, summary = query_index(symbol="000852", file_path=str(tmp_path / "m.csv"),
                              period="min", start_date="2026-08-27", end_date="2026-08-27")
-    assert "Rows: 1" in summary
+    assert "Rows: 2" in summary
 
 
 def test_query_index_hs_daily_falls_back_to_tencent(monkeypatch, tmp_path):

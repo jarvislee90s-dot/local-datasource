@@ -791,3 +791,52 @@ def test_yahoo_swallowed_rate_limit_in_shared_errors_triggers_cooldown(monkeypat
     assert res2.source == "stooq"
     assert router2.is_in_cooldown("yahoo") is False
 
+
+def test_real_yfinance_download_ctx_errors_rate_limit_vs_empty(monkeypatch):
+    """不 mock yf.download，只 mock yf.Ticker.history：验证真实 yfinance 1.8.0 ctx.errors 限流捕获与空表对照。"""
+    import yfinance as yf
+    from yfinance.exceptions import YFRateLimitError
+    from local_datasource.providers import common
+
+    # 用例 A：Ticker.history 抛出 YFRateLimitError() → 经真实 _download_impl(ctx, ...) 捕获 ctx.errors → 抛 UpstreamRateLimitError 且冷却 yahoo
+    def fake_history_rate_limit(self, *args, **kwargs):
+        raise YFRateLimitError()
+
+    monkeypatch.setattr(yf.Ticker, "history", fake_history_rate_limit)
+    with pytest.raises(common.UpstreamRateLimitError, match="限流"):
+        common.fetch_yahoo_daily("AAPL", "2026-01-01", "2026-01-10", ["date", "close"])
+
+    router_a = SourceRouter(RoutingConfig(cooldown_steps=[180]))
+    res_a = router_a.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="yahoo",
+                region="overseas",
+                fetcher=lambda: common.fetch_yahoo_daily("AAPL", "2026-01-01", "2026-01-10", ["date", "close"]),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: _sample_df("stooq")),
+        ],
+    )
+    assert res_a.source == "stooq"
+    assert res_a.fallback_from == "yahoo"
+    assert router_a.is_in_cooldown("yahoo") is True
+
+    # 用例 B：Ticker.history 返回空 DataFrame → 切到备源且不冷却 yahoo
+    monkeypatch.setattr(yf.Ticker, "history", lambda self, *a, **kw: pd.DataFrame())
+    router_b = SourceRouter(RoutingConfig(cooldown_steps=[180]))
+    res_b = router_b.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="yahoo",
+                region="overseas",
+                fetcher=lambda: common.fetch_yahoo_daily("EMPTYTEST", "2026-01-01", "2026-01-10", ["date", "close"]),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: _sample_df("stooq")),
+        ],
+    )
+    assert res_b.source == "stooq"
+    assert res_b.fallback_from == "yahoo"
+    assert router_b.is_in_cooldown("yahoo") is False
+

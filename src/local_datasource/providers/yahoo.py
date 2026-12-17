@@ -17,9 +17,10 @@ from local_datasource.config import load_config
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     CoverageError,
-    clear_yf_shared_errors,
+    UpstreamRateLimitError,
+    _is_yf_rate_limit_error,
+    download_yahoo_with_errors,
     guard_minute_depth,
-    raise_if_yf_rate_limited,
 )
 from local_datasource.providers.router import EmptySourceError, SourceCandidate, get_router
 from local_datasource.providers.schema import (
@@ -199,10 +200,12 @@ def _query_yfinance(
     else:
         kwargs["period"] = period
 
-    clear_yf_shared_errors(ticker)
-    df = yf.download(ticker.upper(), **kwargs)
+    df, err = download_yahoo_with_errors(ticker.upper(), **kwargs)
     if df is None or df.empty:
-        raise_if_yf_rate_limited(ticker)
+        if _is_yf_rate_limit_error(err):
+            raise UpstreamRateLimitError(
+                f"Yahoo Finance({ticker})限流/网络故障: {err}。该源在当前网络不可达,请检查网络/代理后重试"
+            )
         return pd.DataFrame()
 
     # yfinance 单标的也返回 (Field, Ticker) 两层列索引：取字段层（Close 而非 Close AAPL）

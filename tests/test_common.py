@@ -87,7 +87,13 @@ def test_filter_by_date_empty_no_columns():
 
 
 def test_guard_minute_depth_ok_when_start_within_coverage():
-    df = pd.DataFrame({"datetime": ["2026-08-25 09:31:00", "2026-08-27 15:00:00"]})
+    df = pd.DataFrame({
+        "datetime": [
+            "2026-08-25 09:31:00", "2026-08-25 15:00:00",
+            "2026-08-26 09:31:00", "2026-08-26 15:00:00",
+            "2026-08-27 09:31:00", "2026-08-27 15:00:00",
+        ]
+    })
     guard_minute_depth(df, "2026-08-25", source="新浪")  # 不抛即通过
 
 
@@ -153,12 +159,12 @@ def test_fetch_tencent_minute_renames_and_filters(monkeypatch, tmp_path):
     from local_datasource.providers import common
 
     fake = pd.DataFrame({
-        "day": ["2026-08-25 09:31:00", "2026-08-26 15:00:00"],
-        "open": [1.0, 1.1], "close": [1.0, 1.1],
+        "day": ["2026-08-25 09:31:00", "2026-08-26 09:31:00", "2026-08-26 15:00:00"],
+        "open": [1.0, 1.05, 1.1], "close": [1.0, 1.05, 1.1],
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     out = fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-26", end_date="2026-08-26")
-    assert len(out) == 1
+    assert len(out) == 2
     assert "datetime" in out.columns
 
 
@@ -166,12 +172,12 @@ def test_fetch_tencent_minute_empty_after_filter_raises(monkeypatch):
     from local_datasource.providers import common
 
     fake = pd.DataFrame({
-        "day": ["2026-08-25 09:31:00", "2026-08-27 09:31:00"],
+        "day": ["2026-08-25 09:31:00", "2026-08-25 15:00:00"],
         "open": [1.0, 1.1], "close": [1.0, 1.1],
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     with pytest.raises(ValueError, match="No minute data"):
-        fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-26", end_date="2026-08-26")
+        fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-29", end_date="2026-08-29")
 
 
 def test_guard_minute_depth_same_day_truncation_and_tail_gap():
@@ -188,15 +194,43 @@ def test_guard_minute_depth_same_day_truncation_and_tail_gap():
     with pytest.raises(CoverageError, match="补数"):
         guard_minute_depth(df_tail, "2026-12-07", end_date="2026-12-09")
 
-    # 周末尾部放行: 12-11(周五) ~ 12-13(周日)
-    df_wknd = pd.DataFrame({"datetime": ["2026-12-07 09:35:00", "2026-12-11 15:00:00"]})
+    # 周末尾部放行: 12-07(周一) ~ 12-13(周日), 补齐 12-07~12-11 每日开收盘
+    df_wknd = pd.DataFrame({
+        "datetime": [
+            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
+            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
+            "2026-12-09 09:35:00", "2026-12-09 15:00:00",
+            "2026-12-10 09:35:00", "2026-12-10 15:00:00",
+            "2026-12-11 09:35:00", "2026-12-11 15:00:00",
+        ]
+    })
     guard_minute_depth(df_wknd, "2026-12-07", end_date="2026-12-13", freq="5")
 
-    # 首日上午停牌且 8-9 日停牌/休市: 原始数据含 12-04 和 12-10
+    # 停牌需独立证据: 无 suspended_days 时中间缺 12-08 抛 CoverageError; 传入 suspended_days={"2026-12-08"} 时放行
     df_halt = pd.DataFrame({
-        "datetime": ["2026-12-04 15:00:00", "2026-12-07 13:05:00", "2026-12-10 09:35:00"]
+        "datetime": [
+            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
+            "2026-12-09 09:35:00", "2026-12-09 15:00:00",
+        ]
     })
-    guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09")
+    with pytest.raises(CoverageError, match="缺失交易日"):
+        guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09", freq="5")
+    guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09", freq="5", suspended_days={"2026-12-08"})
+
+
+def test_guard_minute_depth_national_holiday_and_trading_day():
+    """2026 国庆法定休市(10-01~10-07)放行，仅 10-08 完整交易日即通过。"""
+    from local_datasource.providers.common import is_cn_trading_day
+
+    assert is_cn_trading_day("2026-10-01") is False
+    assert is_cn_trading_day("2026-10-07") is False
+    assert is_cn_trading_day("2026-10-08") is True
+    assert is_cn_trading_day("2025-10-08") is False
+
+    times = pd.date_range("2026-10-08 09:35:00", "2026-10-08 11:30:00", freq="5min").tolist() + \
+            pd.date_range("2026-10-08 13:05:00", "2026-10-08 15:00:00", freq="5min").tolist()
+    df_oct = pd.DataFrame({"datetime": [t.strftime("%Y-%m-%d %H:%M:%S") for t in times]})
+    guard_minute_depth(df_oct, "2026-10-01", end_date="2026-10-08", freq="5")
 
 
 def test_guard_minute_depth_session_boundaries_and_intraday_live(monkeypatch):
@@ -231,7 +265,11 @@ def test_guard_minute_depth_session_boundaries_and_intraday_live(monkeypatch):
 
     monkeypatch.setattr(common, "datetime", FakeDatetime)
     df_live = pd.DataFrame({
-        "datetime": ["2026-12-07 09:35:00", "2026-12-08 15:00:00", "2026-12-09 10:25:00"]
+        "datetime": [
+            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
+            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
+            "2026-12-09 09:35:00", "2026-12-09 10:25:00",
+        ]
     })
     guard_minute_depth(df_live, "2026-12-07", end_date="2026-12-09", freq="5")
 
