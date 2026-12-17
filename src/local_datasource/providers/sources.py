@@ -6,6 +6,7 @@ import pandas as pd
 import requests
 
 from local_datasource.providers.common import filter_by_date
+from local_datasource.providers.router import EmptySourceError
 
 
 _HEADERS: dict[str, str] = {"User-Agent": "Mozilla/5.0"}
@@ -48,8 +49,12 @@ def fetch_tencent_http_daily(
     payload = resp.json()
 
     symbol_data = (payload.get("data") or {}).get(symbol) or {}
-    preferred_key = f"{adj_param}day" if adj_param else "day"
-    rows = symbol_data.get(preferred_key) or symbol_data.get("day") or []
+    if adj_param:
+        rows = symbol_data.get(f"{adj_param}day") or []
+        if not rows:
+            raise EmptySourceError(f"tencent 缺少 {adj_param}day 复权数据")
+    else:
+        rows = symbol_data.get("day") or []
     if not rows:
         return pd.DataFrame(columns=cols)
 

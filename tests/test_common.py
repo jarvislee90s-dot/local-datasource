@@ -112,6 +112,37 @@ def test_guard_minute_depth_empty_df_noop():
     guard_minute_depth(pd.DataFrame(columns=["datetime"]), "2026-01-01")
 
 
+def test_guard_minute_depth_weekend_gap_does_not_raise():
+    """请求起点到最早时间戳之间全部是周六/周日时，不误报 CoverageError。"""
+    # 2026-01-10 是周六, 2026-01-11 是周日, 2026-01-12 是周一
+    df = pd.DataFrame({"datetime": ["2026-01-12 09:31:00", "2026-01-12 15:00:00"]})
+    guard_minute_depth(df, "2026-01-10", source="新浪")
+
+    # 若包含周五(2026-01-09)，则应报 CoverageError
+    from local_datasource.providers.common import CoverageError
+    with pytest.raises(CoverageError):
+        guard_minute_depth(df, "2026-01-09", source="新浪")
+
+
+def test_fetch_yahoo_daily_passes_auto_adjust(monkeypatch):
+    from local_datasource.providers import common
+
+    captured = {}
+
+    def fake_download(ticker, **kwargs):
+        captured["ticker"] = ticker
+        captured["kwargs"] = kwargs
+        return pd.DataFrame(
+            {"Open": [10.0], "High": [11.0], "Low": [9.5], "Close": [10.5], "Volume": [1000]},
+            index=pd.to_datetime(["2026-01-05"]),
+        ).rename_axis("Date")
+
+    monkeypatch.setattr(common.yf, "download", fake_download)
+    df = common.fetch_yahoo_daily("600519.SS", "2026-01-05", "2026-01-06", ["date", "open", "high", "low", "close", "volume"], auto_adjust=True)
+    assert captured["kwargs"]["auto_adjust"] is True
+    assert len(df) == 1
+
+
 def test_to_compact_date():
     assert to_compact_date("2026-08-28") == "20260828"
     assert len(to_compact_date(None)) == 8  # 默认今天 YYYYMMDD

@@ -87,9 +87,11 @@ class _VendorHealth:
     region: Region | None = None
 
 
-def classify_error(exc: Exception) -> Literal["business", "empty", "hard"]:
-    """将异常归类为 business（不切源不冷却）、empty（切源不冷却）或 hard（切源并冷却）。"""
-    if isinstance(exc, (CoverageError, BusinessInputError)):
+def classify_error(exc: Exception) -> Literal["business", "empty", "coverage", "hard"]:
+    """将异常归类为 business（不切源不冷却）、coverage（切源不冷却且全败重抛）、empty（切源不冷却）或 hard（切源并冷却）。"""
+    if isinstance(exc, CoverageError):
+        return "coverage"
+    if isinstance(exc, BusinessInputError):
         return "business"
     if isinstance(exc, EmptySourceError):
         return "empty"
@@ -231,6 +233,7 @@ class SourceRouter:
 
         attempts: list[str] = []
         last_exc: Exception | None = None
+        last_coverage_exc: CoverageError | None = None
 
         for cand in to_try:
             try:
@@ -241,6 +244,8 @@ class SourceRouter:
                 kind = classify_error(exc)
                 if kind == "business":
                     raise
+                if kind == "coverage":
+                    last_coverage_exc = exc  # type: ignore[assignment]
                 attempts.append(f"{cand.vendor}: {exc}")
                 last_exc = exc
                 if kind == "hard":
@@ -261,6 +266,8 @@ class SourceRouter:
                 note=cand.note,
             )
 
+        if last_coverage_exc is not None:
+            raise last_coverage_exc
         detail = "; ".join(skipped + attempts)
         raise ValueError(f"{dataset} 所有数据源均失败: {detail}") from last_exc
 

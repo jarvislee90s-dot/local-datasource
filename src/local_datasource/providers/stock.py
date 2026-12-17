@@ -16,15 +16,16 @@ from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     fetch_tencent_minute,
     fetch_yahoo_daily,
+    guard_minute_depth,
     require_minute_range,
     validate_period,
 )
 from local_datasource.providers.router import SourceCandidate, get_router
 from local_datasource.providers.schema import (
-    adjust_ohlc_by_adj_close,
     guard_preflight_minute_span,
     map_direct,
     map_transform,
+    scale_turnover_pct_to_ratio,
     scale_volume_lots_to_shares,
     to_baostock_symbol,
     to_stooq_symbol,
@@ -102,19 +103,18 @@ def _yahoo_candidate(
 ) -> SourceCandidate:
     yahoo_sym = to_yahoo_symbol(symbol, market)
     yahoo_note = "adj≈qfq" if adjust == "qfq" else ("unadjusted" if adjust == "hfq" else None)
-    transforms = [adjust_ohlc_by_adj_close] if adjust == "qfq" else None
 
     def _fetch() -> pd.DataFrame:
         raw = fetch_yahoo_daily(
             yahoo_sym,
             start_date,
             end_date,
-            ["date", "open", "high", "low", "close", "adj close", "volume"],
+            ["date", "open", "high", "low", "close", "volume"],
+            auto_adjust=(adjust == "qfq"),
         )
-        return map_transform(
+        return map_direct(
             raw,
             "stock_daily",
-            transforms=transforms,
             start_date=start_date,
             end_date=end_date,
         )
@@ -154,6 +154,49 @@ def _query_stock_a_min(
     bs_sym = to_baostock_symbol(symbol)
     freq_str = str(freq).lstrip("m")
 
+    def _fetch_em_min() -> pd.DataFrame:
+        raw = ak.stock_zh_a_hist_min_em(
+            symbol=digits,
+            start_date=f"{start_date} 09:30:00",
+            end_date=f"{end_date} 15:00:00",
+            period=freq_str,
+            adjust="",
+        )
+        if raw is not None and not raw.empty:
+            raw = raw.rename(columns=_EM_MIN_COLS)
+            if "datetime" in raw.columns:
+                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财")
+        return map_transform(
+            raw,
+            "stock_min",
+            transforms=[scale_volume_lots_to_shares],
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    def _fetch_tx_min() -> pd.DataFrame:
+        raw = fetch_tencent_http_min(symbol, freq=freq_str)
+        if raw is not None and not raw.empty and "datetime" in raw.columns:
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯")
+        return map_transform(
+            raw,
+            "stock_min",
+            transforms=[scale_volume_lots_to_shares],
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    def _fetch_bs_min() -> pd.DataFrame:
+        raw = fetch_baostock_min(bs_sym, freq=freq_str, start_date=start_date, end_date=end_date, adjust="none")
+        if raw is not None and not raw.empty and "datetime" in raw.columns:
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="Baostock")
+        return map_direct(
+            raw,
+            "stock_min",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
     candidates = [
         SourceCandidate(
             vendor="sina",
@@ -163,41 +206,17 @@ def _query_stock_a_min(
         SourceCandidate(
             vendor="eastmoney",
             region="cn",
-            fetcher=lambda: map_transform(
-                ak.stock_zh_a_hist_min_em(
-                    symbol=digits,
-                    start_date=f"{start_date} 09:30:00",
-                    end_date=f"{end_date} 15:00:00",
-                    period=freq_str,
-                    adjust="",
-                ),
-                "stock_min",
-                rename=_EM_MIN_COLS,
-                transforms=[scale_volume_lots_to_shares],
-                start_date=start_date,
-                end_date=end_date,
-            ),
+            fetcher=_fetch_em_min,
         ),
         SourceCandidate(
             vendor="tencent",
             region="cn",
-            fetcher=lambda: map_transform(
-                fetch_tencent_http_min(symbol, freq=freq_str),
-                "stock_min",
-                transforms=[scale_volume_lots_to_shares],
-                start_date=start_date,
-                end_date=end_date,
-            ),
+            fetcher=_fetch_tx_min,
         ),
         SourceCandidate(
             vendor="baostock",
             region="cn",
-            fetcher=lambda: map_direct(
-                fetch_baostock_min(bs_sym, freq=freq_str, start_date=start_date, end_date=end_date, adjust="none"),
-                "stock_min",
-                start_date=start_date,
-                end_date=end_date,
-            ),
+            fetcher=_fetch_bs_min,
         ),
     ]
     res = get_router().fetch("stock_a_min", candidates)
@@ -242,7 +261,7 @@ def _query_stock_a_daily(
                 ),
                 "stock_daily",
                 rename=_EM_CN_COLS,
-                transforms=[scale_volume_lots_to_shares],
+                transforms=[scale_volume_lots_to_shares, scale_turnover_pct_to_ratio],
                 start_date=start_date,
                 end_date=end_date,
             ),
@@ -250,7 +269,7 @@ def _query_stock_a_daily(
         SourceCandidate(
             vendor="tencent",
             region="cn",
-            fetcher=lambda: map_transform(
+            fetcher=lambda: map_direct(
                 ak.stock_zh_a_hist_tx(
                     symbol=symbol,
                     start_date=start_fmt,
@@ -258,7 +277,6 @@ def _query_stock_a_daily(
                     adjust=em_adjust,
                 ),
                 "stock_daily",
-                transforms=[scale_volume_lots_to_shares],
                 start_date=start_date,
                 end_date=end_date,
             ),
@@ -315,7 +333,7 @@ def _query_stock_hk_daily(
         SourceCandidate(
             vendor="eastmoney",
             region="cn",
-            fetcher=lambda: map_direct(
+            fetcher=lambda: map_transform(
                 ak.stock_hk_hist_em(
                     symbol=symbol,
                     period="daily",
@@ -325,6 +343,7 @@ def _query_stock_hk_daily(
                 ),
                 "stock_daily",
                 rename=_EM_CN_COLS,
+                transforms=[scale_turnover_pct_to_ratio],
                 start_date=start_date,
                 end_date=end_date,
             ),
@@ -369,7 +388,7 @@ def _query_stock_us_daily(
         SourceCandidate(
             vendor="eastmoney",
             region="cn",
-            fetcher=lambda: map_direct(
+            fetcher=lambda: map_transform(
                 ak.stock_us_hist_em(
                     symbol=symbol,
                     period="daily",
@@ -379,6 +398,7 @@ def _query_stock_us_daily(
                 ),
                 "stock_daily",
                 rename=_EM_CN_COLS,
+                transforms=[scale_turnover_pct_to_ratio],
                 start_date=start_date,
                 end_date=end_date,
             ),

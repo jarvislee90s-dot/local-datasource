@@ -199,20 +199,6 @@ def test_business_errors_propagate_immediately_without_failover() -> None:
         fallback_called = True
         return _sample_df("fb")
 
-    def raise_coverage() -> pd.DataFrame:
-        raise CoverageError("分钟数据仅覆盖 2026-01-01 至 2026-02-01，请补数")
-
-    with pytest.raises(CoverageError):
-        router.fetch(
-            "stock_min",
-            [
-                SourceCandidate(vendor="akshare_tx", region="cn", fetcher=raise_coverage),
-                SourceCandidate(vendor="yfinance", region="overseas", fetcher=fallback_fetcher),
-            ],
-        )
-    assert fallback_called is False
-    assert router.is_in_cooldown("akshare_tx") is False
-
     def raise_business() -> pd.DataFrame:
         raise BusinessInputError("非法日期区间")
 
@@ -226,6 +212,40 @@ def test_business_errors_propagate_immediately_without_failover() -> None:
         )
     assert fallback_called is False
     assert router.is_in_cooldown("akshare_em") is False
+
+
+def test_coverage_error_switches_without_cooldown_and_reraises_if_all_fail() -> None:
+    router = SourceRouter(RoutingConfig())
+
+    def raise_coverage() -> pd.DataFrame:
+        raise CoverageError("分钟数据仅覆盖 2026-01-12 至 2026-01-12，请补数")
+
+    # 主源 CoverageError 时不冷却，且切到备选源
+    res = router.fetch(
+        "stock_min",
+        [
+            SourceCandidate(vendor="sina", region="cn", fetcher=raise_coverage),
+            SourceCandidate(vendor="eastmoney", region="cn", fetcher=lambda: _sample_df("em")),
+        ],
+    )
+    assert res.source == "eastmoney"
+    assert res.fallback_from == "sina"
+    assert router.is_in_cooldown("sina") is False
+
+    # 所有源都失败且至少出现过 CoverageError 时，最终重抛 CoverageError
+    def fail_hard() -> pd.DataFrame:
+        raise ConnectionError("429")
+
+    with pytest.raises(CoverageError, match="补数"):
+        router.fetch(
+            "stock_min",
+            [
+                SourceCandidate(vendor="sina", region="cn", fetcher=raise_coverage),
+                SourceCandidate(vendor="eastmoney", region="cn", fetcher=fail_hard),
+            ],
+        )
+    assert router.is_in_cooldown("sina") is False
+    assert router.is_in_cooldown("eastmoney") is True
 
 
 def test_schema_drift_triggers_cooldown_and_failover() -> None:
@@ -335,7 +355,7 @@ def test_disabled_sources_respected() -> None:
 
 
 def test_classify_error_rules() -> None:
-    assert classify_error(CoverageError("depth")) == "business"
+    assert classify_error(CoverageError("depth")) == "coverage"
     assert classify_error(BusinessInputError("bad param")) == "business"
     assert classify_error(EmptySourceError("empty")) == "empty"
     assert classify_error(SchemaDriftError("col missing")) == "hard"

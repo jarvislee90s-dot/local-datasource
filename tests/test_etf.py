@@ -150,6 +150,35 @@ def test_query_etf_min_preflight_guard_blocks_before_network(monkeypatch, tmp_pa
         )
 
 
+def test_query_etf_min_backup_coverage_guard_no_truncated_csv(monkeypatch, tmp_path):
+    """ETF 分钟备源仅覆盖尾日时，不静默写截断 CSV，抛出 CoverageError。"""
+    from local_datasource.providers import common, etf
+    from local_datasource.providers.common import CoverageError
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _fail)
+    em_df = pd.DataFrame({
+        "时间": ["2026-01-12 09:35:00"],
+        "开盘": [4.0], "最高": [4.1], "最低": [3.9], "收盘": [4.05], "成交量": [100],
+    })
+    monkeypatch.setattr(etf.ak, "fund_etf_hist_min_em", lambda **kwargs: em_df.copy())
+    monkeypatch.setattr(etf, "fetch_tencent_http_min", _fail)
+
+    out_path = tmp_path / "etf_min_trunc.csv"
+    with pytest.raises(CoverageError, match="补数"):
+        query_etf(
+            symbol="510300",
+            file_path=str(out_path),
+            period="min",
+            freq="5",
+            start_date="2026-01-05",
+            end_date="2026-01-12",
+        )
+    assert not out_path.exists()
+
+
 @pytest.mark.skipif(os.environ.get("SKIP_INTEGRATION"), reason="integration")
 def test_query_etf_daily_510300_integration():
     with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f:

@@ -53,7 +53,9 @@ def test_fetch_tencent_http_daily_qfq_and_fallback(monkeypatch):
     assert captured["headers"] == {"User-Agent": "Mozilla/5.0"}
     assert captured["timeout"] == 15
 
-    # Fallback to "day" when "qfqday" is absent
+    # Missing "qfqday" when adjust="qfq" must raise EmptySourceError (never fallback to unadjusted "day")
+    from local_datasource.providers.router import EmptySourceError
+
     payload_day = {
         "code": 0,
         "data": {
@@ -65,10 +67,14 @@ def test_fetch_tencent_http_daily_qfq_and_fallback(monkeypatch):
         },
     }
     monkeypatch.setattr(sources.requests, "get", lambda *a, **kw: _make_response(json_data=payload_day))
-    df_fb = sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="qfq")
-    assert list(df_fb.columns) == ["date", "open", "close", "high", "low", "volume"]
-    assert len(df_fb) == 1
-    assert df_fb.iloc[0]["volume"] == 10000.0
+    with pytest.raises(EmptySourceError, match="qfqday"):
+        sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="qfq")
+
+    # adjust="none" reads "day" normally
+    df_none = sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="none")
+    assert list(df_none.columns) == ["date", "open", "close", "high", "low", "volume"]
+    assert len(df_none) == 1
+    assert df_none.iloc[0]["volume"] == 10000.0
 
 
 def test_fetch_tencent_http_min(monkeypatch):

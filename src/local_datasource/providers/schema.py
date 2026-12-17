@@ -202,6 +202,14 @@ def scale_volume_lots_to_shares(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def scale_turnover_pct_to_ratio(df: pd.DataFrame) -> pd.DataFrame:
+    """将百分比换手率(如 0.36)换算为小数比例(如 0.0036)。"""
+    out = df.copy()
+    if "turnover" in out.columns:
+        out["turnover"] = pd.to_numeric(out["turnover"], errors="coerce") / 100.0
+    return out
+
+
 def ensure_volume_column(df: pd.DataFrame) -> pd.DataFrame:
     """若缺失 volume 列则补 0.0。"""
     out = df.copy()

@@ -196,6 +196,35 @@ def test_query_index_min_preflight_guard_blocks_before_network(monkeypatch, tmp_
         )
 
 
+def test_query_index_min_backup_coverage_guard_no_truncated_csv(monkeypatch, tmp_path):
+    """指数分钟备源仅覆盖尾日时，不静默写截断 CSV，抛出 CoverageError。"""
+    from local_datasource.providers import common, index
+    from local_datasource.providers.common import CoverageError
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _fail)
+    em_df = pd.DataFrame({
+        "时间": ["2026-01-12 09:35:00"],
+        "开盘": [6000.0], "最高": [6010.0], "最低": [5990.0], "收盘": [6005.0], "成交量": [100],
+    })
+    monkeypatch.setattr(index.ak, "index_zh_hist_min_em", lambda **kwargs: em_df.copy())
+    monkeypatch.setattr(index, "fetch_tencent_http_min", _fail)
+
+    out_path = tmp_path / "idx_min_trunc.csv"
+    with pytest.raises(CoverageError, match="补数"):
+        query_index(
+            symbol="000852",
+            file_path=str(out_path),
+            period="min",
+            freq="5",
+            start_date="2026-01-05",
+            end_date="2026-01-12",
+        )
+    assert not out_path.exists()
+
+
 # ---------- 集成 ----------
 
 @pytest.mark.skipif(os.environ.get("SKIP_INTEGRATION"), reason="integration")

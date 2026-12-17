@@ -90,14 +90,23 @@ def require_minute_range(start_date: str | None, end_date: str | None) -> None:
 def guard_minute_depth(df: pd.DataFrame, start_date: str, dt_col: str = "datetime", source: str = "腾讯") -> None:
     """分钟深度守卫:请求起点早于数据实际最早时间戳时报错。
 
+    若 [start_date, earliest) 区间内全部为周末(周六/周日),则不算缺段直接放行;
     空表不在此报错,由上层统一抛 No data。
     """
     if df.empty:
         return
     times = pd.to_datetime(df[dt_col])
-    earliest = times.min().strftime("%Y-%m-%d")
+    min_ts = times.min()
+    if pd.isna(min_ts):
+        return
+    earliest = min_ts.strftime("%Y-%m-%d")
     latest = times.max().strftime("%Y-%m-%d")
     if start_date < earliest:
+        start_dt = pd.Timestamp(start_date[:10])
+        earliest_dt = pd.Timestamp(earliest)
+        gap_days = pd.date_range(start_dt, earliest_dt - pd.Timedelta(days=1), freq="D")
+        if all(d.weekday() >= 5 for d in gap_days):
+            return
         raise CoverageError(
             f"分钟数据仅覆盖 {earliest} 至 {latest}(源: {source}),"
             f"更早区间请从 Wind/终端导出 Excel 提供补数"
@@ -132,6 +141,7 @@ def fetch_yahoo_daily(
     start_date: str | None,
     end_date: str | None,
     columns: list[str],
+    auto_adjust: bool = False,
 ) -> pd.DataFrame:
     """Yahoo Finance 日线通用路径(美元指数回退源/离岸与交叉盘共用)。
 
@@ -140,7 +150,7 @@ def fetch_yahoo_daily(
     Yahoo 异常,以及被拒/限流时 yfinance 不抛异常而返回空表的情形,
     统一报含"不可达"的网络指引并保留异常链。
     """
-    kwargs: dict = {"progress": False}
+    kwargs: dict = {"progress": False, "auto_adjust": auto_adjust}
     if start_date and end_date:
         kwargs["start"] = start_date
         kwargs["end"] = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")

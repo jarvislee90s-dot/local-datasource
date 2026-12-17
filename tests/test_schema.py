@@ -9,6 +9,7 @@ from local_datasource.providers.schema import (
     guard_preflight_minute_span,
     map_direct,
     map_transform,
+    scale_turnover_pct_to_ratio,
     scale_volume_lots_to_shares,
     to_baostock_symbol,
     to_stooq_symbol,
@@ -56,6 +57,20 @@ def test_map_transform_scales_lots_to_shares():
         transforms=[scale_volume_lots_to_shares],
     )
     assert out["volume"].iloc[0] == 1500
+
+
+def test_scale_turnover_pct_to_ratio():
+    df = pd.DataFrame({
+        "date": ["2026-01-02", "2026-01-03"],
+        "turnover": [0.36, "1.25"],
+    })
+    out = scale_turnover_pct_to_ratio(df)
+    assert out["turnover"].iloc[0] == pytest.approx(0.0036)
+    assert out["turnover"].iloc[1] == pytest.approx(0.0125)
+
+    no_turnover = pd.DataFrame({"date": ["2026-01-02"], "close": [10.0]})
+    out2 = scale_turnover_pct_to_ratio(no_turnover)
+    assert list(out2.columns) == ["date", "close"]
 
 
 def test_adjust_ohlc_by_adj_close_scales_prices():

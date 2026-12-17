@@ -15,6 +15,7 @@ from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     fetch_tencent_minute,
     fetch_yahoo_daily,
+    guard_minute_depth,
     require_minute_range,
     to_compact_date,
     validate_period,
@@ -103,6 +104,35 @@ def _query_index_min(
     digits = _index_digits(code)
     freq_str = str(freq).lstrip("m")
 
+    def _fetch_em_min():
+        raw = ak.index_zh_hist_min_em(
+            symbol=digits,
+            period=freq_str,
+            start_date=f"{start_date} 09:30:00",
+            end_date=f"{end_date} 15:00:00",
+        )
+        if raw is not None and not raw.empty:
+            raw = raw.rename(columns=_EM_MIN_COLS)
+            if "datetime" in raw.columns:
+                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财")
+        return map_direct(
+            raw,
+            "index_min",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    def _fetch_tx_min():
+        raw = fetch_tencent_http_min(code, freq=freq_str)
+        if raw is not None and not raw.empty and "datetime" in raw.columns:
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯")
+        return map_direct(
+            raw,
+            "index_min",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
     candidates = [
         SourceCandidate(
             vendor="sina",
@@ -112,28 +142,12 @@ def _query_index_min(
         SourceCandidate(
             vendor="eastmoney",
             region="cn",
-            fetcher=lambda: map_direct(
-                ak.index_zh_hist_min_em(
-                    symbol=digits,
-                    period=freq_str,
-                    start_date=f"{start_date} 09:30:00",
-                    end_date=f"{end_date} 15:00:00",
-                ),
-                "index_min",
-                rename=_EM_MIN_COLS,
-                start_date=start_date,
-                end_date=end_date,
-            ),
+            fetcher=_fetch_em_min,
         ),
         SourceCandidate(
             vendor="tencent",
             region="cn",
-            fetcher=lambda: map_direct(
-                fetch_tencent_http_min(code, freq=freq_str),
-                "index_min",
-                start_date=start_date,
-                end_date=end_date,
-            ),
+            fetcher=_fetch_tx_min,
         ),
     ]
     res = get_router().fetch("index_min", candidates)
