@@ -34,6 +34,16 @@ def _to_numeric(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     return df
 
 
+def _is_tencent_market_trading_day(symbol: str, d: pd.Timestamp) -> bool:
+    """按标的市场选用交易日历：A 股在已核实年份套用休市表，港/美股只判断工作日。"""
+    sym = symbol.lower()
+    if sym.startswith(("sh", "sz", "bj")):
+        if d.year in (2025, 2026):
+            return is_cn_trading_day(d)
+        return d.weekday() < 5
+    return d.weekday() < 5
+
+
 def _fetch_tencent_daily_segment(
     symbol: str,
     start_str: str,
@@ -72,6 +82,19 @@ def _fetch_tencent_daily_segment(
 
     df = pd.DataFrame(parsed, columns=cols)
     df = _to_numeric(df, ["open", "close", "high", "low", "volume"])
+    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+
+    df = df.drop_duplicates(subset=cols)
+    if df["date"].duplicated().any():
+        raise SchemaDriftError(f"tencent 单页 {start_str}~{end_str} 存在同日价格冲突")
+
+    if start_str:
+        df = df[df["date"] >= start_str[:10]]
+    if end_str:
+        df = df[df["date"] <= end_str[:10]]
+    df = df.reset_index(drop=True)
+    if df.empty:
+        return pd.DataFrame(columns=cols), False
     return df, True
 
 
@@ -80,6 +103,7 @@ def fetch_tencent_http_daily(
     start_date: str | None = None,
     end_date: str | None = None,
     adjust: str = "qfq",
+    listing_date: str | None = None,
 ) -> pd.DataFrame:
     """从腾讯财经 HTTP 接口拉取日线数据。"""
     cols = ["date", "open", "close", "high", "low", "volume"]
@@ -95,20 +119,22 @@ def fetch_tencent_http_daily(
             for year in range(start_year, end_year + 1, 2):
                 seg_start = max(start_date[:10], f"{year}-01-01")
                 seg_end = min(end_date[:10], f"{year + 1}-12-31")
-                if seg_start > today:
+                eff_start = max(seg_start, listing_date[:10]) if listing_date else seg_start
+                eff_end = min(seg_end, today)
+                if eff_start > eff_end:
                     continue
-                seg_end_eff = min(seg_end, today)
-                has_trading_day = any(
-                    is_cn_trading_day(d)
-                    for d in pd.date_range(seg_start, seg_end_eff, freq="D")
-                )
                 seg_df, has_rows = _fetch_tencent_daily_segment(
-                    symbol, seg_start, seg_end, adj_param, cols
+                    symbol, seg_start, eff_end, adj_param, cols
                 )
                 if has_rows:
                     frames.append(seg_df)
-                elif has_trading_day:
-                    raise EmptySourceError(f"tencent 分段 {seg_start}~{seg_end} 缺失数据")
+                else:
+                    has_trading_day = any(
+                        _is_tencent_market_trading_day(symbol, d)
+                        for d in pd.date_range(eff_start, eff_end, freq="D")
+                    )
+                    if has_trading_day:
+                        raise EmptySourceError(f"tencent 分段 {seg_start}~{seg_end} 在有效窗口内无数据")
 
             if not frames:
                 if adj_param:
@@ -116,11 +142,10 @@ def fetch_tencent_http_daily(
                 return pd.DataFrame(columns=cols)
 
             df = pd.concat(frames, ignore_index=True)
-            df = (
-                df.drop_duplicates(subset=["date"], keep="last")
-                .sort_values("date")
-                .reset_index(drop=True)
-            )
+            df = df.drop_duplicates(subset=cols)
+            if df["date"].duplicated().any():
+                raise SchemaDriftError("tencent 跨页合并存在同日价格冲突")
+            df = df.sort_values("date").reset_index(drop=True)
             df = filter_by_date(df, start_date=start_date, end_date=end_date, date_col="date")
             return df.reset_index(drop=True)
 

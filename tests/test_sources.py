@@ -432,7 +432,7 @@ def test_fetch_tencent_http_daily_5y_rejects_empty_trailing_segment(monkeypatch)
 
     monkeypatch.setattr(sources.requests, "get", fake_get_empty_tail)
 
-    with pytest.raises(EmptySourceError, match="缺失数据"):
+    with pytest.raises(EmptySourceError, match="在有效窗口内无数据|缺失数据"):
         sources.fetch_tencent_http_daily("sh600519", "2022-01-01", "2026-12-15", adjust="qfq")
 
 
@@ -496,3 +496,31 @@ def test_fetch_eastmoney_us_daily_malformed_response_raises_schema_drift_and_sto
     assert res.source == "stooq"
     assert res.fallback_from == "eastmoney"
     assert router.is_in_cooldown("eastmoney") is True
+
+
+def test_fetch_tencent_http_daily_hk_us_not_skip_cn_national_holiday(monkeypatch):
+    """港/美股分段不误套 A 股国庆休市日历：hk00700/usAAPL 在 2026-10-01~10-07 空页必须抛 EmptySourceError。"""
+    from local_datasource.providers.router import EmptySourceError
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        symbol, _, seg_start, *_ = param.split(",")
+        if seg_start == "2024-01-01":
+            rows = [["2024-01-02", "100.0", "101.0", "102.0", "99.0", "1000"]]
+        else:
+            # 2026-10-01 ~ 2026-10-07 返回空
+            rows = []
+        return _make_response(json_data={"code": 0, "data": {symbol: {"qfqday": rows}}})
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+
+    for sym in ("hk00700", "usAAPL"):
+        with pytest.raises(EmptySourceError, match="无数据|缺失数据"):
+            sources.fetch_tencent_http_daily(
+                sym,
+                start_date="2024-01-01",
+                end_date="2026-10-07",
+                adjust="qfq",
+                listing_date="2026-10-01",
+            )
+

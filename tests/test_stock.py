@@ -1017,3 +1017,211 @@ def test_query_stock_a_min_intraday_live_passes_without_false_coverage_error(mon
     assert pd.read_csv(file_path)["datetime"].iloc[-1] == "2026-12-09 10:25:00"
 
 
+def test_query_stock_tencent_out_of_window_middle_page_switches_and_preserves_prices(monkeypatch, tmp_path):
+    """腾讯中页错窗返回2022数据：场景A切源到baostock且收盘价严格[101,102,103]；场景B全源失败且不落盘。"""
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+
+    def fake_tencent_get(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        seg_start = param.split(",")[2]
+        if seg_start == "2022-01-01":
+            rows = [["2022-01-04", "101.0", "101.0", "102.0", "100.0", "1000"]]
+        elif seg_start == "2024-01-01":
+            # 中页(2024-2025)错窗返回 2022-01-04:999
+            rows = [["2022-01-04", "999.0", "999.0", "999.0", "999.0", "9999"]]
+        else:
+            rows = [["2026-01-05", "103.0", "103.0", "104.0", "102.0", "1000"]]
+        return type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"code": 0, "data": {"sh600519": {"qfqday": rows}}},
+        })()
+
+    monkeypatch.setattr(sources.requests, "get", fake_tencent_get)
+
+    bs_df = pd.DataFrame({
+        "date": ["2022-01-04", "2024-01-02", "2026-01-05"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 103.0],
+        "volume": [100000.0, 100000.0, 100000.0],
+    })
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_df.copy())
+
+    # 场景 A：切源到 baostock，CSV 共 3 行且收盘价严格为 [101.0, 102.0, 103.0]
+    get_router().reset()
+    out_ok = tmp_path / "out_of_window_ok.csv"
+    file_path, summary = query_stock(
+        "600519", market="a", start_date="2022-01-01", end_date="2026-01-10",
+        file_path=str(out_ok), adjust="qfq",
+    )
+    assert "Source: baostock (fallback)" in summary
+    df = pd.read_csv(file_path)
+    assert len(df) == 3
+    assert df["close"].tolist() == [101.0, 102.0, 103.0]
+
+    # 场景 B：所有备源均不可用 -> 抛异常且目标 CSV 不存在（不落盘）
+    get_router().reset()
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+    out_fail = tmp_path / "out_of_window_fail.csv"
+    with pytest.raises(Exception):
+        query_stock(
+            "600519", market="a", start_date="2022-01-01", end_date="2026-01-10",
+            file_path=str(out_fail), adjust="qfq",
+        )
+    assert not out_fail.exists()
+
+
+def test_query_stock_tencent_empty_first_middle_last_segments_all_rejected(monkeypatch, tmp_path):
+    """已上市标的分别空首段、空中段、空尾段，均拒绝腾讯并切源到 baostock。"""
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+
+    bs_df = pd.DataFrame({
+        "date": ["2022-01-04", "2024-01-02", "2026-01-05"],
+        "open": [10.0, 11.0, 12.0],
+        "high": [10.5, 11.5, 12.5],
+        "low": [9.5, 10.5, 11.5],
+        "close": [10.0, 11.0, 12.0],
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_df.copy())
+
+    for empty_seg in ("2022-01-01", "2024-01-01", "2026-01-01"):
+        get_router().reset()
+
+        def fake_get(url, params=None, headers=None, timeout=None, _empty=empty_seg):
+            seg_start = (params or {}).get("param", "").split(",")[2]
+            if seg_start == _empty:
+                rows = []
+            elif seg_start == "2022-01-01":
+                rows = [["2022-01-04", "10.0", "10.0", "10.5", "9.5", "100"]]
+            elif seg_start == "2024-01-01":
+                rows = [["2024-01-02", "11.0", "11.0", "11.5", "10.5", "100"]]
+            else:
+                rows = [["2026-01-05", "12.0", "12.0", "12.5", "11.5", "100"]]
+            return type("Resp", (), {
+                "raise_for_status": lambda self: None,
+                "json": lambda self: {"code": 0, "data": {"sh600519": {"qfqday": rows}}},
+            })()
+
+        monkeypatch.setattr(sources.requests, "get", fake_get)
+        out_path = tmp_path / f"empty_{empty_seg}.csv"
+        _, summary = query_stock(
+            "600519", market="a", start_date="2022-01-01", end_date="2026-01-10",
+            file_path=str(out_path), adjust="qfq",
+        )
+        assert "Source: baostock (fallback)" in summary
+        assert len(pd.read_csv(out_path)) == 3
+
+
+def test_query_stock_cambricon_pre_ipo_empty_page_allowed(monkeypatch, tmp_path):
+    """688256.SH + listing_date='2020-07-20' 查 2018-01-01~2022-12-31：2018-19 空页放行，命中 tencent。"""
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        seg_start = (params or {}).get("param", "").split(",")[2]
+        if seg_start == "2018-01-01":
+            rows = []
+        elif seg_start == "2020-01-01":
+            rows = [["2020-07-20", "250.0", "212.4", "295.0", "205.0", "10000"]]
+        else:
+            rows = [["2022-01-04", "95.0", "96.0", "97.0", "94.0", "5000"]]
+        return type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"code": 0, "data": {"sh688256": {"qfqday": rows}}},
+        })()
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+
+    out_path = tmp_path / "cambricon_pre_ipo.csv"
+    file_path, summary = query_stock(
+        "688256", market="a", start_date="2018-01-01", end_date="2022-12-31",
+        file_path=str(out_path), adjust="qfq", listing_date="2020-07-20",
+    )
+    assert "Source: tencent (fallback)" in summary
+    df = pd.read_csv(file_path)
+    assert df["date"].tolist() == ["2020-07-20", "2022-01-04"]
+    assert df["close"].tolist() == [212.4, 96.0]
+
+
+def test_query_stock_tencent_intra_page_price_conflict_switches_source(monkeypatch, tmp_path):
+    """单页内同日价格冲突不静默 keep='last'，立即抛 SchemaDriftError 并切源到 baostock。"""
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+
+    payload_conflict = {
+        "code": 0,
+        "data": {
+            "sh600519": {
+                "qfqday": [
+                    ["2026-01-05", "1500.0", "1510.0", "1520.0", "1490.0", "10000"],
+                    ["2026-01-05", "1500.0", "9999.0", "1520.0", "1490.0", "10000"],
+                ]
+            }
+        },
+    }
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: payload_conflict,
+        })(),
+    )
+
+    bs_df = pd.DataFrame({
+        "date": ["2026-01-05"],
+        "open": [1500.0], "high": [1520.0], "low": [1490.0], "close": [1510.0], "volume": [1000000.0],
+    })
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_df.copy())
+
+    out_path = tmp_path / "intra_conflict.csv"
+    file_path, summary = query_stock(
+        "600519", market="a", start_date="2026-01-05", end_date="2026-01-05",
+        file_path=str(out_path), adjust="qfq",
+    )
+    assert "Source: baostock (fallback)" in summary
+    assert get_router().is_in_cooldown("tencent") is True
+    df = pd.read_csv(file_path)
+    assert len(df) == 1
+    assert df["close"].iloc[0] == pytest.approx(1510.0)
+
+
+

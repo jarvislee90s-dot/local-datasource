@@ -234,6 +234,7 @@ def _query_stock_a_daily(
     start_fmt: str,
     end_fmt: str,
     adjust: str,
+    listing_date: str | None = None,
 ) -> list[SourceCandidate]:
     symbol = _normalize_a_code(ticker)
     digits = _a_digits(symbol)
@@ -244,7 +245,13 @@ def _query_stock_a_daily(
         vendor="tencent",
         region="cn",
         fetcher=lambda: map_transform(
-            fetch_tencent_http_daily(symbol, start_date=start_date, end_date=end_date, adjust=adjust),
+            fetch_tencent_http_daily(
+                symbol,
+                start_date=start_date,
+                end_date=end_date,
+                adjust=adjust,
+                listing_date=listing_date,
+            ),
             "stock_daily",
             transforms=[scale_volume_lots_to_shares],
             start_date=start_date,
@@ -320,6 +327,7 @@ def _query_stock_hk_daily(
     start_fmt: str,
     end_fmt: str,
     adjust: str,
+    listing_date: str | None = None,
 ) -> list[SourceCandidate]:
     symbol = _normalize_hk_code(ticker)
     em_adjust = "" if adjust == "none" else adjust
@@ -357,7 +365,13 @@ def _query_stock_hk_daily(
             vendor="tencent",
             region="cn",
             fetcher=lambda: map_direct(
-                fetch_tencent_http_daily(f"hk{symbol}", start_date=start_date, end_date=end_date, adjust=adjust),
+                fetch_tencent_http_daily(
+                    f"hk{symbol}",
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                    listing_date=listing_date,
+                ),
                 "stock_daily",
                 start_date=start_date,
                 end_date=end_date,
@@ -376,6 +390,7 @@ def _query_stock_us_daily(
     start_fmt: str,
     end_fmt: str,
     adjust: str,
+    listing_date: str | None = None,
 ) -> list[SourceCandidate]:
     symbol = _normalize_us_code(ticker)
     em_adjust = "" if adjust == "none" else adjust
@@ -416,7 +431,13 @@ def _query_stock_us_daily(
             vendor="tencent",
             region="cn",
             fetcher=lambda: map_direct(
-                fetch_tencent_http_daily(f"us{symbol}", start_date=start_date, end_date=end_date, adjust=adjust),
+                fetch_tencent_http_daily(
+                    f"us{symbol}",
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
+                    listing_date=listing_date,
+                ),
                 "stock_daily",
                 start_date=start_date,
                 end_date=end_date,
@@ -437,6 +458,7 @@ def query_stock(
     adjust: str = "qfq",
     period: str = "daily",
     freq: str = "1",
+    listing_date: str | None = None,
 ) -> tuple[str, str]:
     """查询指定市场的股票历史行情并输出 CSV。
 
@@ -449,6 +471,7 @@ def query_stock(
         adjust: 复权方式(仅 daily),``qfq`` / ``hfq`` / ``none``
         period: ``daily`` 默认 / ``min``(仅 A 股,多源故障切换)
         freq: 分钟粒度 1/5/15/30/60,默认 1
+        listing_date: 可选上市日期 ``YYYY-MM-DD``，用于放行上市前空页
     """
     validate_period(period)
     if period == "min":
@@ -460,11 +483,17 @@ def query_stock(
     end_fmt = datetime.strptime(end_date, "%Y-%m-%d").strftime("%Y%m%d")
 
     if market == "a":
-        candidates = _query_stock_a_daily(ticker, start_date, end_date, start_fmt, end_fmt, adjust)
+        candidates = _query_stock_a_daily(
+            ticker, start_date, end_date, start_fmt, end_fmt, adjust, listing_date=listing_date
+        )
     elif market == "hk":
-        candidates = _query_stock_hk_daily(ticker, start_date, end_date, start_fmt, end_fmt, adjust)
+        candidates = _query_stock_hk_daily(
+            ticker, start_date, end_date, start_fmt, end_fmt, adjust, listing_date=listing_date
+        )
     elif market == "us":
-        candidates = _query_stock_us_daily(ticker, start_date, end_date, start_fmt, end_fmt, adjust)
+        candidates = _query_stock_us_daily(
+            ticker, start_date, end_date, start_fmt, end_fmt, adjust, listing_date=listing_date
+        )
     else:
         raise ValueError(f"Unsupported market: {market}")
 
