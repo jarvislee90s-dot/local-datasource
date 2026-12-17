@@ -114,6 +114,10 @@ class CoverageError(ValueError):
     """
 
 
+class SchemaDriftError(ValueError):
+    """上游返回列漂移、缺少规范必需列或同时间槽价格冲突时抛出。"""
+
+
 def require_columns(
     df: pd.DataFrame, expected_columns: list[str], subject: str,
     hint: str = "请检查 akshare 版本",
@@ -350,7 +354,7 @@ def expected_cn_minute_slots(
 
 
 def guard_cn_minute_slots(
-    df: pd.DataFrame,
+    df: pd.DataFrame | None,
     start_date: str,
     end_date: str,
     freq: str = "1",
@@ -361,17 +365,17 @@ def guard_cn_minute_slots(
     now_fn: Callable[[], datetime] | None = None,
     suspended_days: set[str] | None = None,
     suspended_slots: set[str] | None = None,
-) -> None:
-    """A 股分钟时间槽守卫：按应有交易时间槽集合精确校验覆盖完整性。
+) -> pd.DataFrame:
+    """A 股分钟时间槽守卫：清洗、去重、冲突拒绝并按应有交易时间槽集合精确校验覆盖完整性。
 
-    - 空表不在此报错，交由上层抛 No data。
-    - 实际时间戳按唯一集合比较，重复 bar 绝不抵消缺口。
+    返回经过校验与清洗的 DataFrame（调用方必须仅使用该返回值落盘）：
+    - 空表直接返回空表，交由上层抛 No data。
+    - 仅保留请求范围内已完成的合法时间槽，剔除未来/午休/范围外 bar。
+    - 完全相同的重复行去重保留 1 根；同时间槽 OHLCV 冲突立即抛 SchemaDriftError。
+    - 缺失应有交易时间槽抛 CoverageError。
     """
-    if df.empty:
-        return
-    times = pd.to_datetime(df[dt_col]).dropna()
-    if times.empty:
-        return
+    if df is None or df.empty:
+        return df if df is not None else pd.DataFrame()
 
     expected = expected_cn_minute_slots(
         start_date,
@@ -382,19 +386,55 @@ def guard_cn_minute_slots(
         suspended_days=suspended_days,
         suspended_slots=suspended_slots,
     )
-    if not expected:
-        return
 
-    actual = set(times.dt.strftime("%Y-%m-%d %H:%M:%S"))
+    out = df.copy()
+    raw_times = pd.to_datetime(out[dt_col], errors="coerce")
+    valid_mask = raw_times.notna()
+    out = out.loc[valid_mask].copy()
+    times = raw_times.loc[valid_mask]
+    out[dt_col] = times.dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    if not expected:
+        return out.iloc[0:0]
+
+    expected_set = set(expected)
+    out = out[out[dt_col].isin(expected_set)].copy()
+
+    val_cols = [c for c in ("open", "high", "low", "close", "volume", "amount") if c in out.columns]
+    if val_cols and not out.empty:
+        dedup_df = pd.DataFrame({dt_col: out[dt_col]}, index=out.index)
+        for c in val_cols:
+            num = pd.to_numeric(out[c], errors="coerce")
+            dedup_df[c] = num.where(num.notna() | out[c].isna(), out[c].astype(str))
+        keep_idx = dedup_df.drop_duplicates(subset=[dt_col, *val_cols], keep="first").index
+        out = out.loc[keep_idx].copy()
+    else:
+        out = out.drop_duplicates(subset=[dt_col], keep="first").copy()
+
+    dup_mask = out.duplicated(subset=[dt_col], keep=False)
+    if dup_mask.any():
+        conflict_slots = sorted(out.loc[dup_mask, dt_col].unique().tolist())
+        raise SchemaDriftError(f"{source} 分钟数据存在同时间槽价格冲突({conflict_slots[:3]})")
+
+    actual = set(out[dt_col])
     missing = [s for s in expected if s not in actual]
     if missing:
-        earliest_day = times.min().strftime("%Y-%m-%d")
-        latest_day = times.max().strftime("%Y-%m-%d")
+        if not out.empty:
+            earliest_day = out[dt_col].min()[:10]
+            latest_day = out[dt_col].max()[:10]
+        elif not times.empty:
+            earliest_day = times.min().strftime("%Y-%m-%d")
+            latest_day = times.max().strftime("%Y-%m-%d")
+        else:
+            earliest_day = "N/A"
+            latest_day = "N/A"
         raise CoverageError(
             f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
             f"缺失 {len(missing)} 个交易时间槽(首个缺失: {missing[0]}), "
             f"请从 Wind/终端导出 Excel 提供补数"
         )
+
+    return out.sort_values(dt_col).reset_index(drop=True)
 
 
 def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
@@ -415,13 +455,13 @@ def fetch_tencent_minute(
     now_fn: Callable[[], datetime] | None = None,
     suspended_days: set[str] | None = None,
 ) -> pd.DataFrame:
-    """新浪分钟通用路径(个股/指数/ETF 共用):拉取→列名归一→守卫→区间过滤。
+    """新浪分钟通用路径(个股/指数/ETF 共用):拉取→列名归一→守卫清洗。
 
-    返回 DataFrame 含 ``datetime`` 列;过滤后为空时抛 ValueError。
+    返回经过校验与清洗的 DataFrame 含 ``datetime`` 列;为空时抛 ValueError。
     """
     df = ak.stock_zh_a_hist_min_sina(symbol=symbol, period=freq, adjust="")
     df = df.rename(columns={"day": "datetime"})
-    guard_cn_minute_slots(
+    df = guard_cn_minute_slots(
         df,
         start_date,
         end_date,
@@ -432,7 +472,6 @@ def fetch_tencent_minute(
         now_fn=now_fn,
         suspended_days=suspended_days,
     )
-    df = filter_by_datetime(df, start_date, end_date)
     if df.empty:
         raise ValueError(f"No minute data for {symbol} between {start_date} and {end_date}")
     return df

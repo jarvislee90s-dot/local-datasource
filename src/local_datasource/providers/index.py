@@ -114,7 +114,7 @@ def _query_index_min(
         if raw is not None and not raw.empty:
             raw = raw.rename(columns=_EM_MIN_COLS)
             if "datetime" in raw.columns:
-                guard_cn_minute_slots(
+                raw = guard_cn_minute_slots(
                     raw, start_date, end_date, freq=freq,
                     dt_col="datetime", source="东财", bar_stamp="end",
                 )
@@ -128,7 +128,7 @@ def _query_index_min(
     def _fetch_tx_min():
         raw = fetch_tencent_http_min(code, freq=freq_str)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_cn_minute_slots(
+            raw = guard_cn_minute_slots(
                 raw, start_date, end_date, freq=freq,
                 dt_col="datetime", source="腾讯", bar_stamp="end",
             )

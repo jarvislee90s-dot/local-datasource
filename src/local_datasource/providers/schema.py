@@ -8,11 +8,7 @@ import re
 
 import pandas as pd
 
-from local_datasource.providers.common import filter_by_date, filter_by_datetime
-
-
-class SchemaDriftError(ValueError):
-    """上游返回列漂移或缺少规范必需列时抛出。"""
+from local_datasource.providers.common import SchemaDriftError, filter_by_date, filter_by_datetime
 
 
 @dataclass(frozen=True)

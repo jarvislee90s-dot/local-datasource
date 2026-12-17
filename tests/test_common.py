@@ -393,6 +393,76 @@ def test_expected_cn_minute_slots_start_vs_end_and_all_freqs():
         guard_cn_minute_slots(pd.DataFrame({"datetime": slots_60m_end[:-1]}), day, day, freq="60", bar_stamp="end", now_fn=closed_now)
 
 
+def test_guard_cn_minute_slots_returns_cleaned_df_dedups_strips_future_and_rejects_conflict():
+    """guard_cn_minute_slots 返回清洗后 DataFrame：精确重复去重、剔除未来/午休/范围外 bar、同槽 OHLCV 冲突抛 SchemaDriftError。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import (
+        SchemaDriftError,
+        expected_cn_minute_slots,
+        guard_cn_minute_slots,
+    )
+    from local_datasource.providers.schema import SchemaDriftError as SchemaDriftErrorFromSchema
+
+    assert SchemaDriftError is SchemaDriftErrorFromSchema
+
+    cn_tz = timezone(timedelta(hours=8))
+    yest = "2026-12-07"
+    today = "2026-12-08"
+    premarket_now = lambda: real_datetime(2026, 12, 8, 8, 40, 0, tzinfo=cn_tz)
+
+    slots = expected_cn_minute_slots(yest, yest, freq="5")
+    assert len(slots) == 48
+
+    base_df = pd.DataFrame({
+        "datetime": slots,
+        "open": [100.0] * 48,
+        "high": [101.0] * 48,
+        "low": [99.0] * 48,
+        "close": [100.0] * 48,
+        "volume": [1000.0] * 48,
+    })
+
+    # 1) 完全重复行（含字符串数值 "100" vs 100.0）+ 未来槽 + 午休槽 + 范围外槽 → 均被清洗，返回恰好 48 行
+    dup_row = pd.DataFrame({
+        "datetime": [slots[0]],
+        "open": ["100"],
+        "high": ["101.0"],
+        "low": [99],
+        "close": ["100.00"],
+        "volume": [1000],
+    })
+    extra_rows = pd.DataFrame({
+        "datetime": [f"{today} 15:00:00", f"{yest} 12:00:00", "2026-12-04 15:00:00"],
+        "open": [100.0, 100.0, 100.0],
+        "high": [101.0, 101.0, 101.0],
+        "low": [99.0, 99.0, 99.0],
+        "close": [100.0, 100.0, 100.0],
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    dirty_df = pd.concat([base_df, dup_row, extra_rows], ignore_index=True)
+    cleaned = guard_cn_minute_slots(
+        dirty_df, yest, today, freq="5", dt_col="datetime", source="新浪", now_fn=premarket_now,
+    )
+    assert isinstance(cleaned, pd.DataFrame)
+    assert len(cleaned) == 48
+    assert cleaned["datetime"].tolist() == slots
+
+    # 2) 同槽 OHLCV 冲突 → 立即抛 SchemaDriftError
+    conflict_row = pd.DataFrame({
+        "datetime": [slots[0]],
+        "open": [100.0],
+        "high": [101.0],
+        "low": [99.0],
+        "close": [999.0],
+        "volume": [1000.0],
+    })
+    conflict_df = pd.concat([base_df, conflict_row], ignore_index=True)
+    with pytest.raises(SchemaDriftError, match="同时间槽价格冲突"):
+        guard_cn_minute_slots(
+            conflict_df, yest, yest, freq="5", dt_col="datetime", source="新浪",
+        )
+
+
 def test_expected_cn_minute_slots_rejects_unverified_calendar_year():
     """休市日历未核实年份(如 2023 年)必须直接抛 CoverageError，不能宣称覆盖完整。"""
     from local_datasource.providers.common import CoverageError, expected_cn_minute_slots

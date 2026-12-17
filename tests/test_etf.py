@@ -179,6 +179,87 @@ def test_query_etf_min_backup_coverage_guard_no_truncated_csv(monkeypatch, tmp_p
     assert not out_path.exists()
 
 
+def test_query_etf_min_conflicting_slot_switches_and_writes_48_rows(monkeypatch, tmp_path):
+    """ETF 5m 同槽冲突切源写 48 行回归（含 server.query_etf MCP 入口）。"""
+    from local_datasource import server
+    from local_datasource.providers import common, etf
+
+    day = "2026-12-07"
+    slots = common.expected_cn_minute_slots(day, day, freq="5")
+    assert len(slots) == 48
+
+    clean_sina = pd.DataFrame({
+        "day": slots,
+        "open": [4.0] * 48,
+        "high": [4.1] * 48,
+        "low": [3.9] * 48,
+        "close": [100.0] * 48,
+        "volume": [1000.0] * 48,
+    })
+    conflict_row = clean_sina.iloc[[0]].copy()
+    conflict_row["close"] = 999.0
+    conflict_sina = pd.concat([clean_sina, conflict_row], ignore_index=True)
+
+    clean_em = pd.DataFrame({
+        "时间": slots,
+        "开盘": [4.0] * 48,
+        "最高": [4.1] * 48,
+        "最低": [3.9] * 48,
+        "收盘": [100.0] * 48,
+        "成交量": [10.0] * 48,
+    })
+
+    em_calls = []
+
+    def _em_clean(**kwargs):
+        em_calls.append(1)
+        return clean_em.copy()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: conflict_sina.copy())
+    monkeypatch.setattr(etf.ak, "fund_etf_hist_min_em", _em_clean)
+    monkeypatch.setattr(etf, "fetch_tencent_http_min", _fail)
+
+    get_router().reset()
+    out_path = tmp_path / "etf_conflict_fallback.csv"
+    _, summary = query_etf(
+        symbol="510300", file_path=str(out_path), period="min", freq="5",
+        start_date=day, end_date=day,
+    )
+    assert len(em_calls) == 1
+    assert "Source: eastmoney (fallback)" in summary
+    assert "Rows: 48" in summary
+    written = pd.read_csv(out_path)
+    assert len(written) == 48
+    assert written["datetime"].is_unique
+    assert written.loc[written["datetime"] == f"{day} 09:35:00", "close"].iloc[0] == 100.0
+
+    # MCP server.query_etf 入口
+    get_router().reset()
+    mcp_path = tmp_path / "etf_conflict_mcp.csv"
+    mcp_summary = server.query_etf(
+        symbol="510300", file_path=str(mcp_path), period="min", freq="5",
+        start_date=day, end_date=day,
+    )
+    assert len(em_calls) == 2
+    assert "Source: eastmoney (fallback)" in mcp_summary
+    assert "Rows: 48" in mcp_summary
+    assert len(pd.read_csv(mcp_path)) == 48
+
+    # 无备源时 MCP 返回 Error calling query_etf: 且不落盘
+    monkeypatch.setattr(etf.ak, "fund_etf_hist_min_em", _fail)
+    get_router().reset()
+    no_backup_path = tmp_path / "etf_conflict_no_backup.csv"
+    err_msg = server.query_etf(
+        symbol="510300", file_path=str(no_backup_path), period="min", freq="5",
+        start_date=day, end_date=day,
+    )
+    assert err_msg.startswith("Error calling query_etf:")
+    assert not no_backup_path.exists()
+
+
 @pytest.mark.skipif(os.environ.get("SKIP_INTEGRATION"), reason="integration")
 def test_query_etf_daily_510300_integration():
     with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as f:

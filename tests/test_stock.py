@@ -1307,5 +1307,160 @@ def test_query_stock_a_min_suspended_days_evidence(monkeypatch, tmp_path):
     assert len(pd.read_csv(with_ev_path)) == 96
 
 
+def test_query_stock_a_min_conflicting_slot_switches_and_no_backup_does_not_write(monkeypatch, tmp_path):
+    """48 根 + 1 根同槽冲突(09:35 close=999)：有备源时切源至 Baostock 并只写 48 行；无备源时报错且不落盘（含 MCP server.query_stock）。"""
+    from local_datasource import server
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.common import SchemaDriftError
+    from local_datasource.providers.router import get_router
+
+    day = "2026-12-07"
+    clean_48 = _make_5m_day_bars(day, base_price=100.0)
+    clean_48.loc[0, "close"] = 100.0
+    conflict_row = clean_48.iloc[[0]].copy()
+    conflict_row["close"] = 999.0
+    conflict_49 = pd.concat([clean_48, conflict_row], ignore_index=True)
+
+    def _fail(*a, **kw):
+        raise ConnectionError("down")
+
+    # 1) 有备源：新浪返回冲突 49 行 → 切源 1 次至 Baostock，CSV 恰好 48 行且 09:35 close=100.0
+    bs_calls = []
+
+    def _bs_clean(*a, **kw):
+        bs_calls.append(1)
+        return clean_48.copy()
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: conflict_49.rename(columns={"datetime": "day"}))
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _bs_clean)
+
+    get_router().reset()
+    out_path = tmp_path / "conflict_fallback.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date=day, end_date=day,
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert len(bs_calls) == 1
+    assert "Source: baostock (fallback)" in summary
+    assert "Rows: 48" in summary
+    written = pd.read_csv(out_path)
+    assert len(written) == 48
+    assert written["datetime"].is_unique
+    assert written.loc[written["datetime"] == f"{day} 09:35:00", "close"].iloc[0] == 100.0
+
+    # 2) 经 MCP server.query_stock 入口验证冲突切源与返回摘要
+    get_router().reset()
+    mcp_path = tmp_path / "conflict_mcp.csv"
+    mcp_summary = server.query_stock(
+        ticker="600519", market="a", start_date=day, end_date=day,
+        file_path=str(mcp_path), period="min", freq="5",
+    )
+    assert len(bs_calls) == 2
+    assert "Source: baostock (fallback)" in mcp_summary
+    assert "Rows: 48" in mcp_summary
+    mcp_written = pd.read_csv(mcp_path)
+    assert len(mcp_written) == 48
+    assert mcp_written.loc[mcp_written["datetime"] == f"{day} 09:35:00", "close"].iloc[0] == 100.0
+
+    # 3) 无可用备源时：query_stock 抛异常且 CSV 不落盘；server.query_stock 返回 Error calling query_stock: 且 CSV 不落盘
+    monkeypatch.setattr(stock, "fetch_baostock_min", _fail)
+
+    get_router().reset()
+    no_backup_path = tmp_path / "conflict_no_backup.csv"
+    with pytest.raises(ValueError, match="同时间槽价格冲突"):
+        query_stock(
+            "600519", market="a", start_date=day, end_date=day,
+            file_path=str(no_backup_path), period="min", freq="5",
+        )
+    assert not no_backup_path.exists()
+
+    get_router().reset()
+    no_backup_mcp_path = tmp_path / "conflict_no_backup_mcp.csv"
+    err_msg = server.query_stock(
+        ticker="600519", market="a", start_date=day, end_date=day,
+        file_path=str(no_backup_mcp_path), period="min", freq="5",
+    )
+    assert err_msg.startswith("Error calling query_stock:")
+    assert not no_backup_mcp_path.exists()
+
+
+def test_query_stock_a_min_exact_duplicate_slot_dedups_without_switching(monkeypatch, tmp_path):
+    """48 根 + 1 根完全相同的重复 09:35 → 不切源(Baostock 调用 0 次)、CSV 恰好 48 行。"""
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.router import get_router
+
+    day = "2026-12-07"
+    clean_48 = _make_5m_day_bars(day, base_price=100.0)
+    dup_49 = pd.concat([clean_48, clean_48.iloc[[0]]], ignore_index=True)
+    assert len(dup_49) == 49
+
+    bs_calls = []
+
+    def _fail(*a, **kw):
+        raise ConnectionError("down")
+
+    def _bs_track(*a, **kw):
+        bs_calls.append(1)
+        return clean_48.copy()
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: dup_49.rename(columns={"datetime": "day"}))
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _bs_track)
+
+    get_router().reset()
+    out_path = tmp_path / "exact_dup.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date=day, end_date=day,
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert len(bs_calls) == 0
+    assert "Source: sina" in summary
+    assert "Rows: 48" in summary
+    written = pd.read_csv(out_path)
+    assert len(written) == 48
+    assert written["datetime"].is_unique
+
+
+def test_query_stock_a_min_premarket_0840_strips_future_today_1500_bar(monkeypatch, tmp_path):
+    """北京时间次日 08:40，上游给昨天 48 根 + 今天 15:00(共 49 根) → 剔除未来 15:00，CSV 恰好只写昨天 48 行且不切源。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    cn_tz = timezone(timedelta(hours=8))
+    monkeypatch.setattr(common, "cn_now", lambda: real_datetime(2026, 12, 8, 8, 40, 0, tzinfo=cn_tz), raising=False)
+
+    yest_48 = _make_5m_day_bars("2026-12-07", base_price=100.0)
+    future_row = yest_48.iloc[[-1]].copy()
+    future_row["datetime"] = "2026-12-08 15:00:00"
+    dirty_49 = pd.concat([yest_48, future_row], ignore_index=True)
+
+    backup_calls = []
+
+    def _backup_fail(*a, **kw):
+        backup_calls.append(1)
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: dirty_49.rename(columns={"datetime": "day"}))
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _backup_fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _backup_fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _backup_fail)
+
+    out_path = tmp_path / "premarket_strip_future.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date="2026-12-07", end_date="2026-12-08",
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert len(backup_calls) == 0
+    assert "Rows: 48" in summary
+    written = pd.read_csv(out_path)
+    assert len(written) == 48
+    assert all(dt.startswith("2026-12-07") for dt in written["datetime"])
+
+
 
 
