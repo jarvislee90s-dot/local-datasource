@@ -676,3 +676,93 @@ def test_build_cn_daily_expected_plan_strips_pre_ipo_and_distinguishes_verified(
     )
     with pytest.raises(CoverageError, match="未核实个券"):
         guard_cn_daily_coverage(gap_df, "2026-11-10", "2026-11-12", source="sina", expected_plan=unverified_plan)
+
+
+def test_guard_cn_daily_coverage_strips_full_day_halts_without_deleting_unverified_or_intraday():
+    """excluded_full_day_halts 剔除可信全日停牌脏行，不误删未核实年份/盘中未收盘数据，全被剔除变空时抛错不返回空表。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import (
+        CoverageError,
+        EmptySourceError,
+        build_cn_daily_expected_plan,
+        guard_cn_daily_coverage,
+    )
+
+    cn_tz = timezone(timedelta(hours=8))
+    after_close_now = lambda: real_datetime(2026, 8, 28, 15, 10, 0, tzinfo=cn_tz)
+    intraday_now = lambda: real_datetime(2026, 8, 28, 14, 30, 0, tzinfo=cn_tz)
+
+    # 1) 2026-08-21 ~ 2026-08-28 含 08-24~08-27 全日停牌，plan 保留 excluded_full_day_halts
+    plan = build_cn_daily_expected_plan(
+        "2026-08-21",
+        "2026-08-28",
+        suspended_days={"2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27"},
+        status_verified=True,
+        now_fn=after_close_now,
+    )
+    assert plan.excluded_full_day_halts == frozenset({"2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27"})
+    assert plan.expected_days == ("2026-08-21", "2026-08-28")
+
+    # 混入 08-24 停牌脏行 → 剔除后仅剩 08-21 与 08-28
+    dirty_df = pd.DataFrame({
+        "date": ["2026-08-21", "2026-08-24", "2026-08-28"],
+        "open": [4.0, 999.0, 4.4],
+        "high": [4.1, 999.0, 4.5],
+        "low": [3.9, 999.0, 4.2],
+        "close": [4.05, 999.0, 4.45],
+        "volume": [10000.0, 0.0, 20000.0],
+    })
+    cleaned = guard_cn_daily_coverage(
+        dirty_df, "2026-08-21", "2026-08-28", source="sina", expected_plan=plan,
+    )
+    assert cleaned["date"].tolist() == ["2026-08-21", "2026-08-28"]
+    assert 999.0 not in cleaned["close"].tolist()
+
+    # 2) 当日盘中未收盘数据（14:30）不在 expected_days 内，绝不被误删
+    intraday_plan = build_cn_daily_expected_plan(
+        "2026-08-21",
+        "2026-08-28",
+        suspended_days={"2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27"},
+        status_verified=True,
+        now_fn=intraday_now,
+    )
+    assert "2026-08-28" not in intraday_plan.expected_days
+    cleaned_intraday = guard_cn_daily_coverage(
+        dirty_df, "2026-08-21", "2026-08-28", source="sina", expected_plan=intraday_plan,
+    )
+    assert cleaned_intraday["date"].tolist() == ["2026-08-21", "2026-08-28"]
+
+    # 3) 未核实年份（如 2024）expected_days 为空，但有效行情不被误删，同时停牌脏行仍被剔除
+    plan_2024 = build_cn_daily_expected_plan(
+        "2024-05-06",
+        "2024-05-08",
+        suspended_days={"2024-05-07"},
+        status_verified=True,
+        now_fn=after_close_now,
+    )
+    assert plan_2024.expected_days == ()
+    df_2024 = pd.DataFrame({
+        "date": ["2024-05-06", "2024-05-07", "2024-05-08"],
+        "open": [10.0, 999.0, 10.2],
+        "high": [10.1, 999.0, 10.3],
+        "low": [9.9, 999.0, 10.1],
+        "close": [10.0, 999.0, 10.2],
+        "volume": [1000.0, 0.0, 1100.0],
+    })
+    cleaned_2024 = guard_cn_daily_coverage(
+        df_2024, "2024-05-06", "2024-05-08", source="sina", expected_plan=plan_2024,
+    )
+    assert cleaned_2024["date"].tolist() == ["2024-05-06", "2024-05-08"]
+
+    # 4) 剔除后变空：expected_days 非空 → 抛 CoverageError；expected_days 为空 → 抛 EmptySourceError
+    only_halt_df = dirty_df.iloc[[1]].copy()
+    with pytest.raises(CoverageError, match="已确认应有交易但缺失"):
+        guard_cn_daily_coverage(
+            only_halt_df, "2026-08-21", "2026-08-28", source="sina", expected_plan=plan,
+        )
+
+    only_halt_2024 = df_2024.iloc[[1]].copy()
+    with pytest.raises(EmptySourceError, match="剔除上市前/全日停牌行后无有效行情"):
+        guard_cn_daily_coverage(
+            only_halt_2024, "2024-05-06", "2024-05-08", source="sina", expected_plan=plan_2024,
+        )

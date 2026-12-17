@@ -239,6 +239,7 @@ class CnDailyExpectedPlan:
     expected_days: tuple[str, ...]
     listing_date: str | None = None
     status_verified: bool = False
+    excluded_full_day_halts: frozenset[str] = frozenset()
 
 
 def build_cn_daily_expected_plan(
@@ -258,6 +259,9 @@ def build_cn_daily_expected_plan(
     yesterday_sh = (now_sh - timedelta(days=1)).strftime("%Y-%m-%d")
 
     norm_listing = listing_date[:10] if listing_date else None
+    excluded_halts = frozenset(
+        str(d).strip()[:10] for d in (suspended_days or ()) if str(d).strip()
+    )
     if not start_date or not end_date:
         return CnDailyExpectedPlan(
             effective_start=norm_listing or (start_date[:10] if start_date else ""),
@@ -265,6 +269,7 @@ def build_cn_daily_expected_plan(
             expected_days=(),
             listing_date=norm_listing,
             status_verified=status_verified,
+            excluded_full_day_halts=excluded_halts,
         )
 
     effective_start = max(start_date[:10], norm_listing) if norm_listing else start_date[:10]
@@ -272,13 +277,12 @@ def build_cn_daily_expected_plan(
     if effective_start > closed_end:
         expected_days: tuple[str, ...] = ()
     else:
-        susp = suspended_days or set()
         expected_days = tuple(
             d_str
             for d in pd.date_range(effective_start, closed_end, freq="D")
             if d.year in _CN_VERIFIED_YEARS
             and is_cn_trading_day(d)
-            and (d_str := d.strftime("%Y-%m-%d")) not in susp
+            and (d_str := d.strftime("%Y-%m-%d")) not in excluded_halts
         )
 
     return CnDailyExpectedPlan(
@@ -287,6 +291,7 @@ def build_cn_daily_expected_plan(
         expected_days=expected_days,
         listing_date=norm_listing,
         status_verified=status_verified,
+        excluded_full_day_halts=excluded_halts,
     )
 
 
@@ -303,7 +308,7 @@ def guard_cn_daily_coverage(
     expected_plan: CnDailyExpectedPlan | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> pd.DataFrame:
-    """A 股日线已核实交易日覆盖守卫：裁掉上市前脏行，并仅对已核实年份（2025-2026）校验已收盘交易日是否完整。"""
+    """A 股日线已核实交易日覆盖守卫：裁掉上市前脏行与可信全日停牌脏行，并仅对已核实年份（2025-2026）校验已收盘交易日是否完整。"""
     if df is None or df.empty or not start_date or not end_date:
         return df
 
@@ -321,6 +326,13 @@ def guard_cn_daily_coverage(
     if plan.listing_date:
         out = out[parsed_dates >= plan.listing_date].reset_index(drop=True)
         parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+
+    if plan.excluded_full_day_halts and not out.empty:
+        out = out[~parsed_dates.isin(plan.excluded_full_day_halts)].reset_index(drop=True)
+        parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+
+    if out.empty and not plan.expected_days:
+        raise EmptySourceError(f"日线数据(源: {source})剔除上市前/全日停牌行后无有效行情")
 
     if not plan.expected_days:
         return out

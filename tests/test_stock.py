@@ -2418,6 +2418,148 @@ def test_p1_mcp_registry_loaded_once_per_request_across_failovers(monkeypatch, t
     assert len(load_calls) == 1
 
 
+def test_p1_mcp_000016_strips_full_day_halt_dirty_bar_sina_tencent_baostock(monkeypatch, tmp_path):
+    """P1: 000016 (2026-08-24~2026-08-27 停牌) 混入 08-24 (close=999) 脏行时，新浪/腾讯/Baostock 三路径均只写 2 行且不含 08-24 与 999。"""
+    from local_datasource import server
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    monkeypatch.delenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", raising=False)
+    monkeypatch.delenv("LOCAL_DATASOURCE_LISTING_DATES_FILE", raising=False)
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    dirty_df = pd.DataFrame({
+        "date": ["2026-08-21", "2026-08-24", "2026-08-28"],
+        "open": [4.0, 999.0, 4.4],
+        "high": [4.1, 999.0, 4.5],
+        "low": [3.9, 999.0, 4.2],
+        "close": [4.05, 999.0, 4.45],
+        "volume": [10000.0, 0.0, 20000.0],
+    })
+
+    # 1) 主源新浪路径
+    get_router().reset()
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: dirty_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+
+    sina_csv = tmp_path / "000016_sina_dirty.csv"
+    s_sina = server.query_stock(
+        ticker="000016", market="a", start_date="2026-08-21", end_date="2026-08-28",
+        file_path=str(sina_csv), adjust="qfq",
+    )
+    assert "Rows: 2" in s_sina
+    assert "Source: sina" in s_sina
+    df_sina = pd.read_csv(sina_csv)
+    assert df_sina["date"].tolist() == ["2026-08-21", "2026-08-28"]
+    assert "2026-08-24" not in df_sina["date"].tolist()
+    assert 999.0 not in df_sina["close"].tolist()
+
+    # 2) 备源腾讯路径（新浪/东财失败）
+    get_router().reset()
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: dirty_df.copy())
+
+    tencent_csv = tmp_path / "000016_tencent_dirty.csv"
+    s_tencent = server.query_stock(
+        ticker="000016", market="a", start_date="2026-08-21", end_date="2026-08-28",
+        file_path=str(tencent_csv), adjust="qfq",
+    )
+    assert "Rows: 2" in s_tencent
+    assert "Source: tencent (fallback)" in s_tencent
+    df_tencent = pd.read_csv(tencent_csv)
+    assert df_tencent["date"].tolist() == ["2026-08-21", "2026-08-28"]
+    assert "2026-08-24" not in df_tencent["date"].tolist()
+    assert 999.0 not in df_tencent["close"].tolist()
+
+    # 3) 备源 Baostock 路径（前面全失败）
+    get_router().reset()
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: dirty_df.copy())
+
+    bs_csv = tmp_path / "000016_baostock_dirty.csv"
+    s_bs = server.query_stock(
+        ticker="000016", market="a", start_date="2026-08-21", end_date="2026-08-28",
+        file_path=str(bs_csv), adjust="qfq",
+    )
+    assert "Rows: 2" in s_bs
+    assert "Source: baostock (fallback)" in s_bs
+    df_bs = pd.read_csv(bs_csv)
+    assert df_bs["date"].tolist() == ["2026-08-21", "2026-08-28"]
+    assert "2026-08-24" not in df_bs["date"].tolist()
+    assert 999.0 not in df_bs["close"].tolist()
+
+
+def test_p1_mcp_000016_halt_dirty_bar_and_missing_resumption_switches_or_no_csv(monkeypatch, tmp_path):
+    """P1: 000016 主源仅返 08-21 + 08-24(close=999) 且缺复牌日 08-28 → 备源完整则切源写 2 行；无完整备源则报错且不落盘 CSV。"""
+    from local_datasource import server
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    monkeypatch.delenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", raising=False)
+    monkeypatch.delenv("LOCAL_DATASOURCE_LISTING_DATES_FILE", raising=False)
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    missing_resumption_df = pd.DataFrame({
+        "date": ["2026-08-21", "2026-08-24"],
+        "open": [4.0, 999.0],
+        "high": [4.1, 999.0],
+        "low": [3.9, 999.0],
+        "close": [4.05, 999.0],
+        "volume": [10000.0, 0.0],
+    })
+    clean_full_df = pd.DataFrame({
+        "date": ["2026-08-21", "2026-08-28"],
+        "open": [4.0, 4.4],
+        "high": [4.1, 4.5],
+        "low": [3.9, 4.2],
+        "close": [4.05, 4.45],
+        "volume": [10000.0, 20000.0],
+    })
+
+    # 1) 主源新浪缺 08-28（带 08-24 脏行），备源腾讯完整 → 切源 1 次并写 2 行
+    get_router().reset()
+    tencent_calls: list[int] = []
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: missing_resumption_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: tencent_calls.append(1) or clean_full_df.copy())
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+
+    switch_csv = tmp_path / "000016_switch.csv"
+    s_ok = server.query_stock(
+        ticker="000016", market="a", start_date="2026-08-21", end_date="2026-08-28",
+        file_path=str(switch_csv), adjust="qfq",
+    )
+    assert len(tencent_calls) == 1
+    assert "Rows: 2" in s_ok
+    assert "Source: tencent (fallback)" in s_ok
+    df_ok = pd.read_csv(switch_csv)
+    assert df_ok["date"].tolist() == ["2026-08-21", "2026-08-28"]
+    assert "2026-08-24" not in df_ok["date"].tolist()
+
+    # 2) 无完整备源（备源也只有停牌脏行或同样缺 08-28）→ 返回 Error calling query_stock: 且不落盘 CSV
+    only_halt_df = missing_resumption_df.iloc[[1]].copy()
+    get_router().reset()
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: only_halt_df.copy())
+
+    no_csv = tmp_path / "000016_fail.csv"
+    err = server.query_stock(
+        ticker="000016", market="a", start_date="2026-08-21", end_date="2026-08-28",
+        file_path=str(no_csv), adjust="qfq",
+    )
+    assert err.startswith("Error calling query_stock:")
+    assert not no_csv.exists()
+
+
 
 
 
