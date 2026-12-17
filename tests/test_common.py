@@ -154,16 +154,25 @@ def test_to_compact_date():
     assert len(to_compact_date(None)) == 8  # 默认今天 YYYYMMDD
 
 
+def _with_ohlcv(times: list[str], dt_col: str = "datetime") -> pd.DataFrame:
+    n = len(times)
+    return pd.DataFrame({
+        dt_col: times,
+        "open": [1.0] * n,
+        "high": [1.1] * n,
+        "low": [0.9] * n,
+        "close": [1.05] * n,
+        "volume": [100.0] * n,
+    })
+
+
 def test_fetch_tencent_minute_renames_and_filters(monkeypatch, tmp_path):
     """新浪分钟通用路径:day 列归一为 datetime,按区间过滤。"""
     from local_datasource.providers import common
 
     slots_26 = common.expected_cn_minute_slots("2026-08-26", "2026-08-26", freq="1")
     days = ["2026-08-25 09:31:00"] + slots_26
-    fake = pd.DataFrame({
-        "day": days,
-        "open": [1.0] * len(days), "close": [1.05] * len(days),
-    })
+    fake = _with_ohlcv(days, dt_col="day")
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     out = fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-26", end_date="2026-08-26")
     assert len(out) == 240
@@ -173,10 +182,7 @@ def test_fetch_tencent_minute_renames_and_filters(monkeypatch, tmp_path):
 def test_fetch_tencent_minute_empty_after_filter_raises(monkeypatch):
     from local_datasource.providers import common
 
-    fake = pd.DataFrame({
-        "day": ["2026-08-25 09:31:00", "2026-08-25 15:00:00"],
-        "open": [1.0, 1.1], "close": [1.0, 1.1],
-    })
+    fake = _with_ohlcv(["2026-08-25 09:31:00", "2026-08-25 15:00:00"], dt_col="day")
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     with pytest.raises(ValueError, match="No minute data"):
         fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-29", end_date="2026-08-29")
@@ -191,17 +197,17 @@ def test_guard_minute_depth_same_day_truncation_and_tail_gap():
     )
 
     # 同日起点截断: 14:55 > 09:31
-    df_trunc = pd.DataFrame({"datetime": ["2026-12-07 14:55:00", "2026-12-09 15:00:00"]})
+    df_trunc = _with_ohlcv(["2026-12-07 14:55:00", "2026-12-09 15:00:00"])
     with pytest.raises(CoverageError, match="补数"):
         guard_cn_minute_slots(df_trunc, "2026-12-07", "2026-12-09")
 
     # 尾部缺段: 缺 12-08/12-09 工作日
-    df_tail = pd.DataFrame({"datetime": expected_cn_minute_slots("2026-12-07", "2026-12-07", freq="5")})
+    df_tail = _with_ohlcv(expected_cn_minute_slots("2026-12-07", "2026-12-07", freq="5"))
     with pytest.raises(CoverageError, match="补数"):
         guard_cn_minute_slots(df_tail, "2026-12-07", "2026-12-09", freq="5")
 
     # 周末尾部放行: 12-07(周一) ~ 12-13(周日), 补齐 12-07~12-11 全部 5m 槽位
-    df_wknd = pd.DataFrame({"datetime": expected_cn_minute_slots("2026-12-07", "2026-12-11", freq="5")})
+    df_wknd = _with_ohlcv(expected_cn_minute_slots("2026-12-07", "2026-12-11", freq="5"))
     guard_cn_minute_slots(df_wknd, "2026-12-07", "2026-12-13", freq="5")
 
     # 停牌需独立证据: 无 suspended_days 时中间缺 12-08 抛 CoverageError; 传入 suspended_days={"2026-12-08"} 时放行
@@ -209,7 +215,7 @@ def test_guard_minute_depth_same_day_truncation_and_tail_gap():
         expected_cn_minute_slots("2026-12-07", "2026-12-07", freq="5")
         + expected_cn_minute_slots("2026-12-09", "2026-12-09", freq="5")
     )
-    df_halt = pd.DataFrame({"datetime": halt_slots})
+    df_halt = _with_ohlcv(halt_slots)
     with pytest.raises(CoverageError, match="缺失"):
         guard_cn_minute_slots(df_halt, "2026-12-07", "2026-12-09", freq="5")
     guard_cn_minute_slots(df_halt, "2026-12-07", "2026-12-09", freq="5", suspended_days={"2026-12-08"})
@@ -226,7 +232,7 @@ def test_guard_minute_depth_national_holiday_and_trading_day():
 
     times = pd.date_range("2026-10-08 09:35:00", "2026-10-08 11:30:00", freq="5min").tolist() + \
             pd.date_range("2026-10-08 13:05:00", "2026-10-08 15:00:00", freq="5min").tolist()
-    df_oct = pd.DataFrame({"datetime": [t.strftime("%Y-%m-%d %H:%M:%S") for t in times]})
+    df_oct = _with_ohlcv([t.strftime("%Y-%m-%d %H:%M:%S") for t in times])
     guard_cn_minute_slots(df_oct, "2026-10-01", "2026-10-08", freq="5")
 
 
@@ -242,24 +248,22 @@ def test_guard_minute_depth_session_boundaries_and_intraday_live():
     cn_tz = timezone(timedelta(hours=8))
 
     # freq="5" 首日 10:25:00 > 09:35:00 → CoverageError
-    df_late_start = pd.DataFrame({
-        "datetime": ["2026-12-07 10:25:00", "2026-12-09 15:00:00"]
-    })
+    df_late_start = _with_ohlcv(["2026-12-07 10:25:00", "2026-12-09 15:00:00"])
     with pytest.raises(CoverageError, match="补数"):
         guard_cn_minute_slots(df_late_start, "2026-12-07", "2026-12-09", freq="5")
 
     # freq="5" 已收盘尾日只到 09:35:00 → CoverageError
-    df_early_tail = pd.DataFrame({
-        "datetime": expected_cn_minute_slots("2026-12-07", "2026-12-08", freq="5") + ["2026-12-09 09:35:00"]
-    })
+    df_early_tail = _with_ohlcv(
+        expected_cn_minute_slots("2026-12-07", "2026-12-08", freq="5") + ["2026-12-09 09:35:00"]
+    )
     with pytest.raises(CoverageError, match="补数"):
         guard_cn_minute_slots(df_early_tail, "2026-12-07", "2026-12-09", freq="5")
 
     # 盘中实时查询: end_date == today 且当前时间 10:30:00，数据到 10:30:00 → 放行
     live_now = lambda: real_datetime(2026, 12, 9, 10, 30, 0, tzinfo=cn_tz)
-    df_live = pd.DataFrame({
-        "datetime": expected_cn_minute_slots("2026-12-07", "2026-12-09", freq="5", now_fn=live_now)
-    })
+    df_live = _with_ohlcv(
+        expected_cn_minute_slots("2026-12-07", "2026-12-09", freq="5", now_fn=live_now)
+    )
     guard_cn_minute_slots(df_live, "2026-12-07", "2026-12-09", freq="5", now_fn=live_now)
 
 
@@ -388,9 +392,9 @@ def test_expected_cn_minute_slots_start_vs_end_and_all_freqs():
     assert live_end[-1] == f"{day} 10:30:00"
 
     # 5) guard_cn_minute_slots 对 60m 完整与缺一槽检验
-    guard_cn_minute_slots(pd.DataFrame({"datetime": slots_60m_end}), day, day, freq="60", bar_stamp="end", now_fn=closed_now)
+    guard_cn_minute_slots(_with_ohlcv(slots_60m_end), day, day, freq="60", bar_stamp="end", now_fn=closed_now)
     with pytest.raises(CoverageError, match="补数"):
-        guard_cn_minute_slots(pd.DataFrame({"datetime": slots_60m_end[:-1]}), day, day, freq="60", bar_stamp="end", now_fn=closed_now)
+        guard_cn_minute_slots(_with_ohlcv(slots_60m_end[:-1]), day, day, freq="60", bar_stamp="end", now_fn=closed_now)
 
 
 def test_guard_cn_minute_slots_returns_cleaned_df_dedups_strips_future_and_rejects_conflict():
@@ -469,3 +473,63 @@ def test_expected_cn_minute_slots_rejects_unverified_calendar_year():
 
     with pytest.raises(CoverageError, match="日历"):
         expected_cn_minute_slots("2023-05-04", "2023-05-04", freq="5")
+
+
+def test_guard_cn_minute_slots_missing_required_cols_raises_schema_drift():
+    """缺少 open/high/low/close/volume 中任意必需列时立即抛 SchemaDriftError。"""
+    from local_datasource.providers.common import (
+        SchemaDriftError,
+        expected_cn_minute_slots,
+        guard_cn_minute_slots,
+    )
+
+    day = "2026-12-07"
+    slots = expected_cn_minute_slots(day, day, freq="5")
+    df_missing_vol = pd.DataFrame({
+        "datetime": slots,
+        "open": [10.0] * len(slots),
+        "high": [10.5] * len(slots),
+        "low": [9.5] * len(slots),
+        "close": [10.2] * len(slots),
+    })
+    with pytest.raises(SchemaDriftError, match="缺少必需列"):
+        guard_cn_minute_slots(df_missing_vol, day, day, freq="5", source="测试源")
+
+
+def test_guard_cn_minute_slots_writes_cleaned_float_and_allows_zero_vol_and_nan_amount():
+    """字符串数值校验通过后写回 float 数值；volume==0 与 amount 缺失/NaN 必须放行；非有限/坏值抛 SchemaDriftError。"""
+    from local_datasource.providers.common import (
+        SchemaDriftError,
+        expected_cn_minute_slots,
+        guard_cn_minute_slots,
+    )
+
+    day = "2026-12-07"
+    slots = expected_cn_minute_slots(day, day, freq="5")
+    n = len(slots)
+
+    df_ok = pd.DataFrame({
+        "datetime": slots,
+        "open": ["10.0"] * n,
+        "high": ["10.5"] * n,
+        "low": ["9.5"] * n,
+        "close": ["10.2"] * n,
+        "volume": ["0"] * n,
+        "amount": [float("nan")] * n,
+    })
+    cleaned = guard_cn_minute_slots(df_ok, day, day, freq="5", source="测试源")
+    assert len(cleaned) == n
+    for col in ("open", "high", "low", "close", "volume"):
+        assert pd.api.types.is_numeric_dtype(cleaned[col])
+    assert (cleaned["volume"] == 0.0).all()
+
+    df_no_amount = df_ok.drop(columns=["amount"])
+    cleaned_no_amt = guard_cn_minute_slots(df_no_amount, day, day, freq="5", source="测试源")
+    assert len(cleaned_no_amt) == n
+
+    for bad_val in ("--", "", None, float("nan"), float("inf"), float("-inf")):
+        df_bad = df_no_amount.copy()
+        df_bad["close"] = df_bad["close"].astype(object)
+        df_bad.loc[0, "close"] = bad_val
+        with pytest.raises(SchemaDriftError, match="无效或非有限 OHLCV"):
+            guard_cn_minute_slots(df_bad, day, day, freq="5", source="测试源")

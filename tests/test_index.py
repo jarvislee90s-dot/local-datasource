@@ -103,7 +103,9 @@ def test_query_index_min_happy(monkeypatch, tmp_path):
     days = ["2026-08-26 09:31:00"] + slots_27
     fake = pd.DataFrame({
         "day": days,
-        "open": [1.0] * len(days), "close": [1.05] * len(days),
+        "open": [1.0] * len(days), "high": [1.1] * len(days),
+        "low": [0.9] * len(days), "close": [1.05] * len(days),
+        "volume": [100.0] * len(days),
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     _, summary = query_index(symbol="000852", file_path=str(tmp_path / "m.csv"),
@@ -301,6 +303,73 @@ def test_query_index_min_conflicting_slot_switches_and_writes_48_rows(monkeypatc
     monkeypatch.setattr(index.ak, "index_zh_hist_min_em", _fail)
     get_router().reset()
     no_backup_path = tmp_path / "idx_conflict_no_backup.csv"
+    err_msg = server.query_index(
+        symbol="000852", file_path=str(no_backup_path), period="min", freq="5",
+        start_date=day, end_date=day,
+    )
+    assert err_msg.startswith("Error calling query_index:")
+    assert not no_backup_path.exists()
+
+
+@pytest.mark.parametrize("bad_close", ["--", float("inf")])
+def test_mcp_query_index_min_invalid_close_switches_and_writes_48_rows(monkeypatch, tmp_path, bad_close):
+    """MCP server.query_index: 5m close 含坏值("--" / inf)时整源拒绝并切源写 48 行；无备源时不落盘。"""
+    from local_datasource import server
+    from local_datasource.providers import common, index
+
+    day = "2026-12-07"
+    slots = common.expected_cn_minute_slots(day, day, freq="5")
+    assert len(slots) == 48
+
+    bad_sina = pd.DataFrame({
+        "day": slots,
+        "open": [6000.0] * 48,
+        "high": [6010.0] * 48,
+        "low": [5990.0] * 48,
+        "close": [100.0] * 48,
+        "volume": [1000.0] * 48,
+    })
+    bad_sina["close"] = bad_sina["close"].astype(object)
+    bad_sina.loc[0, "close"] = bad_close
+
+    clean_em = pd.DataFrame({
+        "时间": slots,
+        "开盘": [6000.0] * 48,
+        "最高": [6010.0] * 48,
+        "最低": [5990.0] * 48,
+        "收盘": [100.0] * 48,
+        "成交量": [1000.0] * 48,
+    })
+
+    em_calls = []
+
+    def _em_clean(**kwargs):
+        em_calls.append(1)
+        return clean_em.copy()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: bad_sina.copy())
+    monkeypatch.setattr(index.ak, "index_zh_hist_min_em", _em_clean)
+    monkeypatch.setattr(index, "fetch_tencent_http_min", _fail)
+
+    get_router().reset()
+    mcp_path = tmp_path / "idx_bad_close_mcp.csv"
+    mcp_summary = server.query_index(
+        symbol="000852", file_path=str(mcp_path), period="min", freq="5",
+        start_date=day, end_date=day,
+    )
+    assert len(em_calls) == 1
+    assert "Source: eastmoney (fallback)" in mcp_summary
+    assert "Rows: 48" in mcp_summary
+    written = pd.read_csv(mcp_path)
+    assert len(written) == 48
+    assert written.loc[written["datetime"] == f"{day} 09:35:00", "close"].iloc[0] == 100.0
+
+    monkeypatch.setattr(index.ak, "index_zh_hist_min_em", _fail)
+    get_router().reset()
+    no_backup_path = tmp_path / "idx_bad_close_no_backup.csv"
     err_msg = server.query_index(
         symbol="000852", file_path=str(no_backup_path), period="min", freq="5",
         start_date=day, end_date=day,

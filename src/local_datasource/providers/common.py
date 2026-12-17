@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Callable, Literal
 
 import akshare as ak
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
@@ -353,6 +354,9 @@ def expected_cn_minute_slots(
     return expected
 
 
+_REQUIRED_OHLCV_COLS: tuple[str, ...] = ("open", "high", "low", "close", "volume")
+
+
 def guard_cn_minute_slots(
     df: pd.DataFrame | None,
     start_date: str,
@@ -400,12 +404,33 @@ def guard_cn_minute_slots(
     expected_set = set(expected)
     out = out[out[dt_col].isin(expected_set)].copy()
 
-    val_cols = [c for c in ("open", "high", "low", "close", "volume", "amount") if c in out.columns]
+    missing_cols = [c for c in _REQUIRED_OHLCV_COLS if c not in out.columns]
+    if missing_cols:
+        raise SchemaDriftError(f"{source} 分钟数据缺少必需列 {missing_cols}")
+
+    if not out.empty:
+        bad_cols: list[str] = []
+        numeric_cols: dict[str, pd.Series] = {}
+        for c in _REQUIRED_OHLCV_COLS:
+            num = pd.to_numeric(out[c], errors="coerce")
+            if num.isna().any() or not np.isfinite(num.to_numpy(dtype=float)).all():
+                bad_cols.append(c)
+            else:
+                numeric_cols[c] = num
+        if bad_cols:
+            raise SchemaDriftError(f"{source} 分钟数据存在无效或非有限 OHLCV 数值(列: {bad_cols})")
+        for c, num in numeric_cols.items():
+            out[c] = num
+
+    val_cols = [c for c in (*_REQUIRED_OHLCV_COLS, "amount") if c in out.columns]
     if val_cols and not out.empty:
         dedup_df = pd.DataFrame({dt_col: out[dt_col]}, index=out.index)
         for c in val_cols:
-            num = pd.to_numeric(out[c], errors="coerce")
-            dedup_df[c] = num.where(num.notna() | out[c].isna(), out[c].astype(str))
+            if c in _REQUIRED_OHLCV_COLS:
+                dedup_df[c] = out[c]
+            else:
+                num = pd.to_numeric(out[c], errors="coerce")
+                dedup_df[c] = num.where(num.notna() | out[c].isna(), out[c].astype(str))
         keep_idx = dedup_df.drop_duplicates(subset=[dt_col, *val_cols], keep="first").index
         out = out.loc[keep_idx].copy()
     else:

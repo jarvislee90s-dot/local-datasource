@@ -105,7 +105,9 @@ def test_query_stock_min_happy(monkeypatch, tmp_path):
     days = ["2026-08-26 09:31:00"] + slots_27
     fake = pd.DataFrame({
         "day": days,
-        "open": [1500.0] * len(days), "close": [1505.0] * len(days),
+        "open": [1500.0] * len(days), "high": [1510.0] * len(days),
+        "low": [1495.0] * len(days), "close": [1505.0] * len(days),
+        "volume": [100.0] * len(days),
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     file_path, summary = query_stock("600519", market="a",
@@ -1691,6 +1693,101 @@ def test_query_stock_a_min_premarket_0840_strips_future_today_1500_bar(monkeypat
     written = pd.read_csv(out_path)
     assert len(written) == 48
     assert all(dt.startswith("2026-12-07") for dt in written["datetime"])
+
+
+@pytest.mark.parametrize("bad_close", ["--", None, float("nan"), float("inf"), float("-inf")])
+def test_mcp_query_stock_a_min_invalid_close_switches_and_no_backup_does_not_write(monkeypatch, tmp_path, bad_close):
+    """MCP server.query_stock: 09:35 close 为非数值/NaN/inf 时整源拒绝并切源至 Baostock；无备源时返回 Error 且不落盘。"""
+    from local_datasource import server
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.router import get_router
+
+    day = "2026-12-07"
+    clean_48 = _make_5m_day_bars(day, base_price=100.0)
+    clean_48.loc[0, "close"] = 100.0
+
+    bad_48 = clean_48.copy()
+    bad_48["close"] = bad_48["close"].astype(object)
+    bad_48.loc[0, "close"] = bad_close
+
+    def _fail(*a, **kw):
+        raise ConnectionError("down")
+
+    bs_calls = []
+
+    def _bs_clean(*a, **kw):
+        bs_calls.append(1)
+        return clean_48.copy()
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: bad_48.rename(columns={"datetime": "day"}))
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _bs_clean)
+
+    # 1) 有有效备源：Baostock 恰好调用 1 次，CSV 共 48 行且 09:35 close == 100.0
+    get_router().reset()
+    mcp_path = tmp_path / "bad_close_fallback.csv"
+    mcp_summary = server.query_stock(
+        ticker="600519", market="a", start_date=day, end_date=day,
+        file_path=str(mcp_path), period="min", freq="5",
+    )
+    assert len(bs_calls) == 1
+    assert "Source: baostock (fallback)" in mcp_summary
+    assert "Rows: 48" in mcp_summary
+    written = pd.read_csv(mcp_path)
+    assert len(written) == 48
+    assert written.loc[written["datetime"] == f"{day} 09:35:00", "close"].iloc[0] == 100.0
+
+    # 2) 无有效备源：MCP 返回 Error calling query_stock: 且不创建 CSV
+    monkeypatch.setattr(stock, "fetch_baostock_min", _fail)
+    get_router().reset()
+    no_backup_path = tmp_path / "bad_close_no_backup.csv"
+    err_msg = server.query_stock(
+        ticker="600519", market="a", start_date=day, end_date=day,
+        file_path=str(no_backup_path), period="min", freq="5",
+    )
+    assert err_msg.startswith("Error calling query_stock:")
+    assert not no_backup_path.exists()
+
+
+def test_mcp_query_stock_a_min_allows_zero_volume_and_missing_amount(monkeypatch, tmp_path):
+    """MCP server.query_stock: volume=0 且不含 amount 列时合法放行，不切源正常写出 48 行。"""
+    from local_datasource import server
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.router import get_router
+
+    day = "2026-12-07"
+    zero_vol_48 = _make_5m_day_bars(day, base_price=100.0)
+    zero_vol_48["volume"] = 0.0
+    assert "amount" not in zero_vol_48.columns
+
+    bs_calls = []
+
+    def _fail(*a, **kw):
+        raise ConnectionError("down")
+
+    def _bs_track(*a, **kw):
+        bs_calls.append(1)
+        return zero_vol_48.copy()
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: zero_vol_48.rename(columns={"datetime": "day"}))
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _bs_track)
+
+    get_router().reset()
+    out_path = tmp_path / "zero_vol_no_amount.csv"
+    mcp_summary = server.query_stock(
+        ticker="600519", market="a", start_date=day, end_date=day,
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert len(bs_calls) == 0
+    assert "Source: sina" in mcp_summary
+    assert "Rows: 48" in mcp_summary
+    written = pd.read_csv(out_path)
+    assert len(written) == 48
+    assert (written["volume"] == 0.0).all()
+
 
 
 
