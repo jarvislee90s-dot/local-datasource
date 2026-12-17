@@ -324,7 +324,7 @@ def guard_cn_daily_coverage(
         now_fn=now_fn,
     )
 
-    out = df
+    out = df.copy()
     parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
     if plan.listing_date:
         out = out[parsed_dates >= plan.listing_date].reset_index(drop=True)
@@ -332,15 +332,56 @@ def guard_cn_daily_coverage(
 
     if plan.excluded_full_day_halts and not out.empty:
         out = out[~parsed_dates.isin(plan.excluded_full_day_halts)].reset_index(drop=True)
-        parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
 
     if out.empty and not plan.expected_days:
         raise EmptySourceError(f"日线数据(源: {source})剔除上市前/全日停牌行后无有效行情")
 
+    if not out.empty:
+        raw_dates = pd.to_datetime(out[date_col], errors="coerce")
+        if raw_dates.isna().any():
+            raise SchemaDriftError(f"日线数据(源: {source})存在无法解析的日期")
+        out[date_col] = raw_dates.dt.strftime("%Y-%m-%d")
+
+        missing_cols = [c for c in _REQUIRED_OHLCV_COLS if c not in out.columns]
+        if missing_cols:
+            raise SchemaDriftError(f"日线数据(源: {source})缺少必需列 {missing_cols}")
+
+        bad_cols: list[str] = []
+        numeric_cols: dict[str, pd.Series] = {}
+        for c in _REQUIRED_OHLCV_COLS:
+            num = pd.to_numeric(out[c], errors="coerce")
+            if num.isna().any() or not np.isfinite(num.to_numpy(dtype=float)).all():
+                bad_cols.append(c)
+            else:
+                numeric_cols[c] = num
+        if bad_cols:
+            raise SchemaDriftError(f"日线数据(源: {source})存在无效或非有限 OHLCV 数值(列: {bad_cols})")
+        for c, num in numeric_cols.items():
+            out[c] = num
+
+        other_cols = [c for c in out.columns if c not in (date_col, *_REQUIRED_OHLCV_COLS)]
+        val_cols = [*_REQUIRED_OHLCV_COLS, *other_cols]
+        dedup_df = pd.DataFrame({date_col: out[date_col]}, index=out.index)
+        for c in val_cols:
+            if c in _REQUIRED_OHLCV_COLS:
+                dedup_df[c] = out[c]
+            else:
+                num = pd.to_numeric(out[c], errors="coerce")
+                dedup_df[c] = num.where(num.notna() | out[c].isna(), out[c].astype(str))
+        keep_idx = dedup_df.drop_duplicates(subset=[date_col, *val_cols], keep="first").index
+        out = out.loc[keep_idx].copy()
+
+        dup_mask = out.duplicated(subset=[date_col], keep=False)
+        if dup_mask.any():
+            conflict_dates = sorted(out.loc[dup_mask, date_col].unique().tolist())
+            raise SchemaDriftError(f"日线数据(源: {source})存在同日行情冲突({conflict_dates[:3]})")
+
+        out = out.sort_values(date_col).reset_index(drop=True)
+
     if not plan.expected_days:
         return out
 
-    actual_days = set(parsed_dates.dropna())
+    actual_days = set(out[date_col])
     missing = [d for d in plan.expected_days if d not in actual_days]
     if missing:
         confirmed_missing = [d for d in missing if d in plan.verified_trading_days]

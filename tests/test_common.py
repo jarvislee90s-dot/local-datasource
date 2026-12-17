@@ -819,3 +819,83 @@ def test_guard_cn_daily_coverage_verifies_per_date_not_whole_ticker():
             df_only_28, "2026-04-28", "2026-04-30", source="sina", expected_plan=plan_partial,
         )
 
+
+def test_guard_cn_daily_coverage_ohlcv_quality_dedup_conflict_and_unverified_year():
+    """guard_cn_daily_coverage：缺必需列、不可解析日期、非有限 OHLCV、同日冲突抛 SchemaDriftError；精确去重与未核实年份坏值拦截。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import SchemaDriftError, guard_cn_daily_coverage
+
+    cn_tz = timezone(timedelta(hours=8))
+    after_close_now = lambda: real_datetime(2026, 12, 10, 15, 10, 0, tzinfo=cn_tz)
+
+    base_df = pd.DataFrame({
+        "date": ["2026-12-07", "2026-12-08", "2026-12-09"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 103.0],
+        "volume": [0.0, 1000.0, 1200.0],
+    })
+
+    # 1) 缺少必需列
+    with pytest.raises(SchemaDriftError, match="缺少必需列"):
+        guard_cn_daily_coverage(
+            base_df.drop(columns=["volume"]), "2026-12-07", "2026-12-09",
+            source="sina", now_fn=after_close_now,
+        )
+
+    # 2) 不可解析日期
+    bad_date_df = base_df.copy()
+    bad_date_df.loc[1, "date"] = "not-a-date"
+    with pytest.raises(SchemaDriftError, match="无法解析的日期"):
+        guard_cn_daily_coverage(
+            bad_date_df, "2026-12-07", "2026-12-09",
+            source="sina", now_fn=after_close_now,
+        )
+
+    # 3) 非有限或非数值 OHLCV（"--", None, NaN, inf, -inf）
+    for bad_val in ("--", None, float("nan"), float("inf"), float("-inf")):
+        bad_df = base_df.copy()
+        bad_df["close"] = bad_df["close"].astype(object)
+        bad_df.loc[1, "close"] = bad_val
+        with pytest.raises(SchemaDriftError, match="无效或非有限 OHLCV"):
+            guard_cn_daily_coverage(
+                bad_df, "2026-12-07", "2026-12-09",
+                source="sina", now_fn=after_close_now,
+            )
+
+    # 4) 同日行情冲突（绝不 keep="last"）
+    conflict_df = pd.concat([base_df, base_df.iloc[[1]].assign(close=999.0)], ignore_index=True)
+    with pytest.raises(SchemaDriftError, match="同日行情冲突"):
+        guard_cn_daily_coverage(
+            conflict_df, "2026-12-07", "2026-12-09",
+            source="sina", now_fn=after_close_now,
+        )
+
+    # 5) 完全相同的重复行精确去重 + 合法 volume=0 + 可选列 amount=NaN 放行
+    dup_df = pd.concat([base_df, base_df.iloc[[1]]], ignore_index=True)
+    dup_df["amount"] = float("nan")
+    cleaned = guard_cn_daily_coverage(
+        dup_df, "2026-12-07", "2026-12-09",
+        source="sina", now_fn=after_close_now,
+    )
+    assert len(cleaned) == 3
+    assert cleaned["date"].tolist() == ["2026-12-07", "2026-12-08", "2026-12-09"]
+    assert cleaned.loc[0, "volume"] == 0.0
+
+    # 6) 未核实年份（2023）坏值不被提前返回放过
+    df_2023_bad = pd.DataFrame({
+        "date": ["2023-05-08", "2023-05-09", "2023-05-10"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": [101.0, float("inf"), 103.0],
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    with pytest.raises(SchemaDriftError, match="无效或非有限 OHLCV"):
+        guard_cn_daily_coverage(
+            df_2023_bad, "2023-05-08", "2023-05-10",
+            source="sina", now_fn=after_close_now,
+        )
+
+

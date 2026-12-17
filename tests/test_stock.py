@@ -2664,6 +2664,289 @@ def test_p2_mcp_000016_april_unverified_default_then_configured_halt_and_missing
     assert "已确认应有交易" not in err_c2
 
 
+@pytest.mark.parametrize("bad_close", ["--", None, float("nan"), float("inf"), float("-inf")])
+def test_p1_mcp_stock_a_daily_sina_invalid_close_switches_and_no_backup_no_csv(monkeypatch, tmp_path, bad_close):
+    """P1 ①: 新浪三天齐全但 8 日 close 为非数值/None/NaN/inf/-inf → 整源拒绝并切源至 Baostock(1次)；无备源报错且不落盘。"""
+    from local_datasource import server
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    bad_df = pd.DataFrame({
+        "date": ["2026-12-07", "2026-12-08", "2026-12-09"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": pd.Series([101.0, bad_close, 103.0], dtype=object),
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    bs_full_df = pd.DataFrame({
+        "date": ["2026-12-07", "2026-12-08", "2026-12-09"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 103.0],
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    bs_calls: list[int] = []
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: bad_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_calls.append(1) or bs_full_df.copy())
+
+    get_router().reset()
+    ok_path = tmp_path / "sina_bad_close_ok.csv"
+    res = server.query_stock(
+        ticker="600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(ok_path), adjust="qfq",
+    )
+    assert len(bs_calls) == 1
+    assert "Source: baostock (fallback)" in res
+    df = pd.read_csv(ok_path)
+    assert len(df) == 3
+    assert df["date"].nunique() == 3
+    assert df["date"].tolist() == ["2026-12-07", "2026-12-08", "2026-12-09"]
+    assert df.loc[df["date"] == "2026-12-08", "close"].iloc[0] == pytest.approx(102.0)
+
+    # 无有效备源：返回 Error calling query_stock: 且不创建 CSV
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+    get_router().reset()
+    fail_path = tmp_path / "sina_bad_close_fail.csv"
+    err = server.query_stock(
+        ticker="600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(fail_path), adjust="qfq",
+    )
+    assert err.startswith("Error calling query_stock:")
+    assert not fail_path.exists()
+
+
+def test_p1_mcp_stock_a_daily_sina_same_day_conflict_switches_and_no_backup_no_csv(monkeypatch, tmp_path):
+    """P1 ②: 新浪 8 日同时给 102.0 与 999.0(4行) → 整源拒绝并切源至 Baostock(1次)写 3 行；无备源不创建 CSV。"""
+    from local_datasource import server
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    conflict_df = pd.DataFrame({
+        "date": ["2026-12-07", "2026-12-08", "2026-12-08", "2026-12-09"],
+        "open": [101.0, 102.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 999.0, 104.0],
+        "low": [100.0, 101.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 999.0, 103.0],
+        "volume": [1000.0, 1000.0, 1000.0, 1000.0],
+    })
+    bs_full_df = pd.DataFrame({
+        "date": ["2026-12-07", "2026-12-08", "2026-12-09"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 103.0],
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    bs_calls: list[int] = []
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: conflict_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_calls.append(1) or bs_full_df.copy())
+
+    get_router().reset()
+    ok_path = tmp_path / "sina_conflict_ok.csv"
+    res = server.query_stock(
+        ticker="600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(ok_path), adjust="qfq",
+    )
+    assert len(bs_calls) == 1
+    assert "Source: baostock (fallback)" in res
+    df = pd.read_csv(ok_path)
+    assert len(df) == 3
+    assert df["date"].nunique() == 3
+    assert df.loc[df["date"] == "2026-12-08", "close"].iloc[0] == pytest.approx(102.0)
+
+    # 无备源时不创建 CSV
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+    get_router().reset()
+    fail_path = tmp_path / "sina_conflict_fail.csv"
+    err = server.query_stock(
+        ticker="600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(fail_path), adjust="qfq",
+    )
+    assert err.startswith("Error calling query_stock:")
+    assert not fail_path.exists()
+
+
+def test_p1_mcp_stock_a_daily_tencent_dash_close_rejected_and_switches(monkeypatch, tmp_path):
+    """P1 ③: 强制走腾讯且 8 日收盘为 '--'(经 _to_numeric 变 NaN) → 拒绝腾讯并切源至 Baostock(1次)写 3 行。"""
+    from local_datasource import server
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+
+    payload_dash = {
+        "code": 0,
+        "data": {
+            "sh600519": {
+                "qfqday": [
+                    ["2026-12-07", "101.0", "101.0", "102.0", "100.0", "100"],
+                    ["2026-12-08", "102.0", "--", "103.0", "101.0", "100"],
+                    ["2026-12-09", "103.0", "103.0", "104.0", "102.0", "100"],
+                ]
+            }
+        },
+    }
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: payload_dash,
+        })(),
+    )
+
+    bs_full_df = pd.DataFrame({
+        "date": ["2026-12-07", "2026-12-08", "2026-12-09"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 103.0],
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    bs_calls: list[int] = []
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_calls.append(1) or bs_full_df.copy())
+
+    get_router().reset()
+    out_path = tmp_path / "tx_dash_close.csv"
+    res = server.query_stock(
+        ticker="600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(out_path), adjust="qfq",
+    )
+    assert len(bs_calls) == 1
+    assert "Source: baostock (fallback)" in res
+    df = pd.read_csv(out_path)
+    assert len(df) == 3
+    assert df["date"].nunique() == 3
+    assert df.loc[df["date"] == "2026-12-08", "close"].iloc[0] == pytest.approx(102.0)
+
+
+def test_p1_mcp_stock_a_daily_exact_duplicate_dedups_without_switching_and_allows_zero_vol(monkeypatch, tmp_path):
+    """P1 ④: 新浪 8 日有完全相同重复行(共4行)，且 7 日 volume=0、无 amount 列 → 不切源(Baostock 0次)，写 3 行唯一日期。"""
+    from local_datasource import server
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    dup_df = pd.DataFrame({
+        "date": ["2026-12-07", "2026-12-08", "2026-12-08", "2026-12-09"],
+        "open": [101.0, 102.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 102.0, 103.0],
+        "volume": [0.0, 1000.0, 1000.0, 1200.0],
+    })
+    assert "amount" not in dup_df.columns
+    bs_calls: list[int] = []
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: dup_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_calls.append(1) or pd.DataFrame())
+
+    get_router().reset()
+    out_path = tmp_path / "sina_exact_dup.csv"
+    res = server.query_stock(
+        ticker="600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(out_path), adjust="qfq",
+    )
+    assert len(bs_calls) == 0
+    assert "Source: sina" in res
+    assert "Rows: 3" in res
+    df = pd.read_csv(out_path)
+    assert len(df) == 3
+    assert df["date"].tolist() == ["2026-12-07", "2026-12-08", "2026-12-09"]
+    assert df.loc[df["date"] == "2026-12-07", "volume"].iloc[0] == 0.0
+
+
+@pytest.mark.parametrize("bad_close", ["--", float("inf")])
+def test_p1_mcp_stock_a_daily_unverified_year_bad_close_not_bypassed(monkeypatch, tmp_path, bad_close):
+    """P1 ⑤: 未核实年份(2023-05-08~2023-05-10, expected_days 为空)新浪 9 日 close 坏值 → 不被提前返回放过，切源至 Baostock(1次)；无备源不落盘。"""
+    from local_datasource import server
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    bad_2023_df = pd.DataFrame({
+        "date": ["2023-05-08", "2023-05-09", "2023-05-10"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": pd.Series([101.0, bad_close, 103.0], dtype=object),
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    bs_2023_df = pd.DataFrame({
+        "date": ["2023-05-08", "2023-05-09", "2023-05-10"],
+        "open": [101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0],
+        "low": [100.0, 101.0, 102.0],
+        "close": [101.0, 102.0, 103.0],
+        "volume": [1000.0, 1000.0, 1000.0],
+    })
+    bs_calls: list[int] = []
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: bad_2023_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_calls.append(1) or bs_2023_df.copy())
+
+    get_router().reset()
+    ok_path = tmp_path / "unverified_2023_ok.csv"
+    res = server.query_stock(
+        ticker="600519", market="a", start_date="2023-05-08", end_date="2023-05-10",
+        file_path=str(ok_path), adjust="qfq",
+    )
+    assert len(bs_calls) == 1
+    assert "Source: baostock (fallback)" in res
+    df = pd.read_csv(ok_path)
+    assert len(df) == 3
+    assert df["date"].tolist() == ["2023-05-08", "2023-05-09", "2023-05-10"]
+    assert df.loc[df["date"] == "2023-05-09", "close"].iloc[0] == pytest.approx(102.0)
+
+    # 无备源时不创建 CSV
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+    get_router().reset()
+    fail_path = tmp_path / "unverified_2023_fail.csv"
+    err = server.query_stock(
+        ticker="600519", market="a", start_date="2023-05-08", end_date="2023-05-10",
+        file_path=str(fail_path), adjust="qfq",
+    )
+    assert err.startswith("Error calling query_stock:")
+    assert not fail_path.exists()
+
+
+
 
 
 
