@@ -158,13 +158,15 @@ def test_fetch_tencent_minute_renames_and_filters(monkeypatch, tmp_path):
     """新浪分钟通用路径:day 列归一为 datetime,按区间过滤。"""
     from local_datasource.providers import common
 
+    slots_26 = common.expected_cn_minute_slots("2026-08-26", "2026-08-26", freq="1")
+    days = ["2026-08-25 09:31:00"] + slots_26
     fake = pd.DataFrame({
-        "day": ["2026-08-25 09:31:00", "2026-08-26 09:31:00", "2026-08-26 15:00:00"],
-        "open": [1.0, 1.05, 1.1], "close": [1.0, 1.05, 1.1],
+        "day": days,
+        "open": [1.0] * len(days), "close": [1.05] * len(days),
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     out = fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-26", end_date="2026-08-26")
-    assert len(out) == 2
+    assert len(out) == 240
     assert "datetime" in out.columns
 
 
@@ -181,46 +183,41 @@ def test_fetch_tencent_minute_empty_after_filter_raises(monkeypatch):
 
 
 def test_guard_minute_depth_same_day_truncation_and_tail_gap():
-    """同日起点截断与尾部缺段抛 CoverageError；周末尾部与前后有数据时放行。"""
-    from local_datasource.providers.common import CoverageError
+    """同日起点截断与尾部缺段抛 CoverageError；周末尾部与独立停牌证据放行。"""
+    from local_datasource.providers.common import (
+        CoverageError,
+        expected_cn_minute_slots,
+        guard_cn_minute_slots,
+    )
 
-    # 同日起点截断: 14:55 > 10:30
+    # 同日起点截断: 14:55 > 09:31
     df_trunc = pd.DataFrame({"datetime": ["2026-12-07 14:55:00", "2026-12-09 15:00:00"]})
     with pytest.raises(CoverageError, match="补数"):
-        guard_minute_depth(df_trunc, "2026-12-07", end_date="2026-12-09")
+        guard_cn_minute_slots(df_trunc, "2026-12-07", "2026-12-09")
 
     # 尾部缺段: 缺 12-08/12-09 工作日
-    df_tail = pd.DataFrame({"datetime": ["2026-12-07 09:35:00", "2026-12-07 15:00:00"]})
+    df_tail = pd.DataFrame({"datetime": expected_cn_minute_slots("2026-12-07", "2026-12-07", freq="5")})
     with pytest.raises(CoverageError, match="补数"):
-        guard_minute_depth(df_tail, "2026-12-07", end_date="2026-12-09")
+        guard_cn_minute_slots(df_tail, "2026-12-07", "2026-12-09", freq="5")
 
-    # 周末尾部放行: 12-07(周一) ~ 12-13(周日), 补齐 12-07~12-11 每日开收盘
-    df_wknd = pd.DataFrame({
-        "datetime": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-            "2026-12-09 09:35:00", "2026-12-09 15:00:00",
-            "2026-12-10 09:35:00", "2026-12-10 15:00:00",
-            "2026-12-11 09:35:00", "2026-12-11 15:00:00",
-        ]
-    })
-    guard_minute_depth(df_wknd, "2026-12-07", end_date="2026-12-13", freq="5")
+    # 周末尾部放行: 12-07(周一) ~ 12-13(周日), 补齐 12-07~12-11 全部 5m 槽位
+    df_wknd = pd.DataFrame({"datetime": expected_cn_minute_slots("2026-12-07", "2026-12-11", freq="5")})
+    guard_cn_minute_slots(df_wknd, "2026-12-07", "2026-12-13", freq="5")
 
     # 停牌需独立证据: 无 suspended_days 时中间缺 12-08 抛 CoverageError; 传入 suspended_days={"2026-12-08"} 时放行
-    df_halt = pd.DataFrame({
-        "datetime": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-09 09:35:00", "2026-12-09 15:00:00",
-        ]
-    })
-    with pytest.raises(CoverageError, match="缺失交易日"):
-        guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09", freq="5")
-    guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09", freq="5", suspended_days={"2026-12-08"})
+    halt_slots = (
+        expected_cn_minute_slots("2026-12-07", "2026-12-07", freq="5")
+        + expected_cn_minute_slots("2026-12-09", "2026-12-09", freq="5")
+    )
+    df_halt = pd.DataFrame({"datetime": halt_slots})
+    with pytest.raises(CoverageError, match="缺失"):
+        guard_cn_minute_slots(df_halt, "2026-12-07", "2026-12-09", freq="5")
+    guard_cn_minute_slots(df_halt, "2026-12-07", "2026-12-09", freq="5", suspended_days={"2026-12-08"})
 
 
 def test_guard_minute_depth_national_holiday_and_trading_day():
     """2026 国庆法定休市(10-01~10-07)放行，仅 10-08 完整交易日即通过。"""
-    from local_datasource.providers.common import is_cn_trading_day
+    from local_datasource.providers.common import guard_cn_minute_slots, is_cn_trading_day
 
     assert is_cn_trading_day("2026-10-01") is False
     assert is_cn_trading_day("2026-10-07") is False
@@ -230,48 +227,40 @@ def test_guard_minute_depth_national_holiday_and_trading_day():
     times = pd.date_range("2026-10-08 09:35:00", "2026-10-08 11:30:00", freq="5min").tolist() + \
             pd.date_range("2026-10-08 13:05:00", "2026-10-08 15:00:00", freq="5min").tolist()
     df_oct = pd.DataFrame({"datetime": [t.strftime("%Y-%m-%d %H:%M:%S") for t in times]})
-    guard_minute_depth(df_oct, "2026-10-01", end_date="2026-10-08", freq="5")
+    guard_cn_minute_slots(df_oct, "2026-10-01", "2026-10-08", freq="5")
 
 
-def test_guard_minute_depth_session_boundaries_and_intraday_live(monkeypatch):
-    """按交易时段+粒度校验首尾，盘中实时查询不误报。"""
-    from datetime import datetime as real_datetime
-    from local_datasource.providers import common
-    from local_datasource.providers.common import CoverageError
+def test_guard_minute_depth_session_boundaries_and_intraday_live():
+    """按交易时段+粒度校验时间槽，盘中实时查询不误报。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import (
+        CoverageError,
+        expected_cn_minute_slots,
+        guard_cn_minute_slots,
+    )
+
+    cn_tz = timezone(timedelta(hours=8))
 
     # freq="5" 首日 10:25:00 > 09:35:00 → CoverageError
     df_late_start = pd.DataFrame({
         "datetime": ["2026-12-07 10:25:00", "2026-12-09 15:00:00"]
     })
     with pytest.raises(CoverageError, match="补数"):
-        guard_minute_depth(df_late_start, "2026-12-07", end_date="2026-12-09", freq="5")
+        guard_cn_minute_slots(df_late_start, "2026-12-07", "2026-12-09", freq="5")
 
-    # freq="5" 已收盘尾日只到 09:35:00 < 14:55:00 → CoverageError
+    # freq="5" 已收盘尾日只到 09:35:00 → CoverageError
     df_early_tail = pd.DataFrame({
-        "datetime": ["2026-12-07 09:35:00", "2026-12-08 15:00:00", "2026-12-09 09:35:00"]
+        "datetime": expected_cn_minute_slots("2026-12-07", "2026-12-08", freq="5") + ["2026-12-09 09:35:00"]
     })
     with pytest.raises(CoverageError, match="补数"):
-        guard_minute_depth(df_early_tail, "2026-12-07", end_date="2026-12-09", freq="5")
+        guard_cn_minute_slots(df_early_tail, "2026-12-07", "2026-12-09", freq="5")
 
-    # 盘中实时查询: end_date == today 且当前时间 10:30:00，数据到 10:25:00 → 放行
-    class FakeDatetime:
-        @classmethod
-        def now(cls):
-            return real_datetime(2026, 12, 9, 10, 30, 0)
-
-        @classmethod
-        def strptime(cls, *args, **kwargs):
-            return real_datetime.strptime(*args, **kwargs)
-
-    monkeypatch.setattr(common, "datetime", FakeDatetime)
+    # 盘中实时查询: end_date == today 且当前时间 10:30:00，数据到 10:30:00 → 放行
+    live_now = lambda: real_datetime(2026, 12, 9, 10, 30, 0, tzinfo=cn_tz)
     df_live = pd.DataFrame({
-        "datetime": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-            "2026-12-09 09:35:00", "2026-12-09 10:25:00",
-        ]
+        "datetime": expected_cn_minute_slots("2026-12-07", "2026-12-09", freq="5", now_fn=live_now)
     })
-    guard_minute_depth(df_live, "2026-12-07", end_date="2026-12-09", freq="5")
+    guard_cn_minute_slots(df_live, "2026-12-07", "2026-12-09", freq="5", now_fn=live_now)
 
 
 def test_fetch_yahoo_daily_passes_configured_timeout_and_raises_empty_source_error(monkeypatch):
@@ -325,3 +314,88 @@ def test_fetch_yahoo_daily_swallowed_rate_limit_and_clears_stale_errors(monkeypa
     monkeypatch.setattr(common.yf, "download", fake_download_missing)
     with pytest.raises(EmptySourceError):
         common.fetch_yahoo_daily("AAPL", "2026-01-05", "2026-01-06", ["date", "close"])
+
+
+def test_expected_cn_minute_slots_start_vs_end_and_all_freqs():
+    """验证 bar_stamp='end' 与 'start' 以及 1m/5m/15m/30m/60m 全粒度精确时间槽（含午休隔离与盘中逻辑）。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import (
+        CoverageError,
+        expected_cn_minute_slots,
+        guard_cn_minute_slots,
+    )
+
+    cn_tz = timezone(timedelta(hours=8))
+    closed_now = lambda: real_datetime(2026, 12, 8, 16, 0, 0, tzinfo=cn_tz)
+    day = "2026-12-07"
+
+    # 1) bar_stamp="end": 各粒度精确槽数与边界
+    slots_1m = expected_cn_minute_slots(day, day, freq="1", bar_stamp="end", now_fn=closed_now)
+    assert len(slots_1m) == 240
+    assert slots_1m[0] == f"{day} 09:31:00"
+    assert slots_1m[119] == f"{day} 11:30:00"
+    assert slots_1m[120] == f"{day} 13:01:00"
+    assert slots_1m[-1] == f"{day} 15:00:00"
+
+    slots_5m_end = expected_cn_minute_slots(day, day, freq="5m", bar_stamp="end", now_fn=closed_now)
+    assert len(slots_5m_end) == 48
+    assert slots_5m_end[0] == f"{day} 09:35:00"
+    assert slots_5m_end[23] == f"{day} 11:30:00"
+    assert slots_5m_end[24] == f"{day} 13:05:00"
+    assert slots_5m_end[-1] == f"{day} 15:00:00"
+
+    slots_15m = expected_cn_minute_slots(day, day, freq="15", bar_stamp="end", now_fn=closed_now)
+    assert len(slots_15m) == 16
+    assert slots_15m[0] == f"{day} 09:45:00"
+    assert slots_15m[7] == f"{day} 11:30:00"
+    assert slots_15m[8] == f"{day} 13:15:00"
+    assert slots_15m[-1] == f"{day} 15:00:00"
+
+    slots_30m = expected_cn_minute_slots(day, day, freq="30", bar_stamp="end", now_fn=closed_now)
+    assert slots_30m == [
+        f"{day} 10:00:00", f"{day} 10:30:00", f"{day} 11:00:00", f"{day} 11:30:00",
+        f"{day} 13:30:00", f"{day} 14:00:00", f"{day} 14:30:00", f"{day} 15:00:00",
+    ]
+
+    slots_60m_end = expected_cn_minute_slots(day, day, freq="60", bar_stamp="end", now_fn=closed_now)
+    assert slots_60m_end == [
+        f"{day} 10:30:00", f"{day} 11:30:00", f"{day} 14:00:00", f"{day} 15:00:00",
+    ]
+
+    # 2) bar_stamp="start": 各粒度精确槽数与边界
+    slots_5m_start = expected_cn_minute_slots(day, day, freq="5", bar_stamp="start", now_fn=closed_now)
+    assert len(slots_5m_start) == 48
+    assert slots_5m_start[0] == f"{day} 09:30:00"
+    assert slots_5m_start[23] == f"{day} 11:25:00"
+    assert slots_5m_start[24] == f"{day} 13:00:00"
+    assert slots_5m_start[-1] == f"{day} 14:55:00"
+
+    slots_60m_start = expected_cn_minute_slots(day, day, freq="60", bar_stamp="start", now_fn=closed_now)
+    assert slots_60m_start == [
+        f"{day} 09:30:00", f"{day} 10:30:00", f"{day} 13:00:00", f"{day} 14:00:00",
+    ]
+
+    # 3) 午休 11:30-13:00 绝无槽位
+    for s in slots_1m:
+        hhmm = s[11:16]
+        assert not ("11:30" < hhmm < "13:01"), f"午休出现意外槽位: {s}"
+
+    # 4) 盘中 10:30:00 时 bar_stamp="start" 仅要求到 10:25:00 (因为 10:30 的 bar 要 10:35 才结束)
+    live_now = lambda: real_datetime(2026, 12, 7, 10, 30, 0, tzinfo=cn_tz)
+    live_start = expected_cn_minute_slots(day, day, freq="5", bar_stamp="start", now_fn=live_now)
+    assert live_start[-1] == f"{day} 10:25:00"
+    live_end = expected_cn_minute_slots(day, day, freq="5", bar_stamp="end", now_fn=live_now)
+    assert live_end[-1] == f"{day} 10:30:00"
+
+    # 5) guard_cn_minute_slots 对 60m 完整与缺一槽检验
+    guard_cn_minute_slots(pd.DataFrame({"datetime": slots_60m_end}), day, day, freq="60", bar_stamp="end", now_fn=closed_now)
+    with pytest.raises(CoverageError, match="补数"):
+        guard_cn_minute_slots(pd.DataFrame({"datetime": slots_60m_end[:-1]}), day, day, freq="60", bar_stamp="end", now_fn=closed_now)
+
+
+def test_expected_cn_minute_slots_rejects_unverified_calendar_year():
+    """休市日历未核实年份(如 2023 年)必须直接抛 CoverageError，不能宣称覆盖完整。"""
+    from local_datasource.providers.common import CoverageError, expected_cn_minute_slots
+
+    with pytest.raises(CoverageError, match="日历"):
+        expected_cn_minute_slots("2023-05-04", "2023-05-04", freq="5")

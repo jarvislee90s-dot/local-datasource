@@ -101,15 +101,17 @@ def test_query_stock_min_happy(monkeypatch, tmp_path):
     from local_datasource.providers import common
     from local_datasource.providers.stock import query_stock
 
+    slots_27 = common.expected_cn_minute_slots("2026-08-27", "2026-08-27", freq="1")
+    days = ["2026-08-26 09:31:00"] + slots_27
     fake = pd.DataFrame({
-        "day": ["2026-08-26 09:31:00", "2026-08-27 09:31:00", "2026-08-27 15:00:00"],
-        "open": [1500.0, 1505.0, 1510.0], "close": [1505.0, 1510.0, 1515.0],
+        "day": days,
+        "open": [1500.0] * len(days), "close": [1505.0] * len(days),
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     file_path, summary = query_stock("600519", market="a",
                                      start_date="2026-08-27", end_date="2026-08-27",
                                      file_path=str(tmp_path / "min.csv"), period="min")
-    assert "Rows: 2" in summary
+    assert "Rows: 240" in summary
 
 
 def test_query_stock_min_guard_raises(monkeypatch, tmp_path):
@@ -428,9 +430,7 @@ def test_query_stock_a_min_coverage_fallback_to_eastmoney(monkeypatch, tmp_path)
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: sina_df.copy())
 
-    em_times = []
-    for d in ("2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-12"):
-        em_times.extend([f"{d} 09:35:00", f"{d} 15:00:00"])
+    em_times = common.expected_cn_minute_slots("2026-01-05", "2026-01-12", freq="5")
     em_df = pd.DataFrame({
         "时间": em_times,
         "开盘": [1490.0] * len(em_times),
@@ -483,17 +483,13 @@ def test_query_stock_a_min_all_sources_fail_reraises_coverage_without_writing_cs
 
 
 def test_query_stock_a_min_weekend_start_does_not_false_coverage_error(monkeypatch, tmp_path):
-    """请求 2026-01-10(周六) ~ 2026-01-12(周一)，数据源覆盖 2026-01-12 → 不误报 CoverageError。"""
+    """请求 2026-01-10(周六) ~ 2026-01-12(周一)，数据源覆盖 2026-01-12 完整 48 根 → 不误报 CoverageError。"""
     from local_datasource.providers import common
     from local_datasource.providers.router import get_router
 
     get_router().reset()
 
-    sina_df = pd.DataFrame({
-        "day": ["2026-01-12 09:35:00", "2026-01-12 15:00:00"],
-        "open": [1500.0, 1501.0], "high": [1505.0, 1505.0], "low": [1499.0, 1499.0],
-        "close": [1502.0, 1503.0], "volume": [100, 100],
-    })
+    sina_df = _make_5m_day_bars("2026-01-12").rename(columns={"datetime": "day"})
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: sina_df.copy())
 
     out_path = tmp_path / "min_weekend.csv"
@@ -501,7 +497,7 @@ def test_query_stock_a_min_weekend_start_does_not_false_coverage_error(monkeypat
         "600519", market="a", start_date="2026-01-10", end_date="2026-01-12",
         file_path=str(out_path), period="min", freq="5",
     )
-    assert "Rows: 2" in summary
+    assert "Rows: 48" in summary
     assert out_path.exists()
 
 
@@ -670,18 +666,11 @@ def test_query_stock_a_min_same_day_start_truncation_falls_back_to_baostock(monk
 
     def fake_bs_min(symbol, freq, start_date, end_date, adjust="none"):
         bs_called.append((symbol, start_date, end_date))
-        return pd.DataFrame({
-            "datetime": [
-                "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-                "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-                "2026-12-09 09:35:00", "2026-12-09 15:00:00",
-            ],
-            "open": [10.0, 10.05, 10.1, 10.15, 10.2, 10.25],
-            "high": [10.1, 10.15, 10.2, 10.25, 10.3, 10.35],
-            "low": [9.9, 9.95, 10.0, 10.05, 10.1, 10.15],
-            "close": [10.05, 10.1, 10.15, 10.2, 10.25, 10.3],
-            "volume": [1000, 1000, 2000, 2000, 3000, 3000],
-        })
+        return pd.concat([
+            _make_5m_day_bars("2026-12-07"),
+            _make_5m_day_bars("2026-12-08"),
+            _make_5m_day_bars("2026-12-09"),
+        ], ignore_index=True)
 
     monkeypatch.setattr(stock, "fetch_baostock_min", fake_bs_min)
 
@@ -693,7 +682,7 @@ def test_query_stock_a_min_same_day_start_truncation_falls_back_to_baostock(monk
     assert len(bs_called) == 1
     assert "Source: baostock (fallback)" in summary
     df = pd.read_csv(file_path)
-    assert len(df) == 6
+    assert len(df) == 144
     assert df["datetime"].iloc[0] == "2026-12-07 09:35:00"
     assert df["datetime"].iloc[-1] == "2026-12-09 15:00:00"
 
@@ -712,24 +701,14 @@ def test_query_stock_a_min_tail_gap_falls_back_and_reraises_if_all_fail(monkeypa
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _fail)
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
 
-    tx_df = pd.DataFrame({
-        "datetime": ["2026-12-07 09:35:00", "2026-12-07 15:00:00"],
-        "open": [10.0, 10.1], "high": [10.1, 10.2], "low": [9.9, 10.0], "close": [10.05, 10.15], "volume": [100, 100],
-    })
+    tx_df = _make_5m_day_bars("2026-12-07")
     monkeypatch.setattr(stock, "fetch_tencent_http_min", lambda *a, **kw: tx_df.copy())
 
-    bs_full_df = pd.DataFrame({
-        "datetime": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-            "2026-12-09 09:35:00", "2026-12-09 15:00:00",
-        ],
-        "open": [10.0, 10.05, 10.1, 10.15, 10.2, 10.25],
-        "high": [10.1, 10.15, 10.2, 10.25, 10.3, 10.35],
-        "low": [9.9, 9.95, 10.0, 10.05, 10.1, 10.15],
-        "close": [10.05, 10.1, 10.15, 10.2, 10.25, 10.3],
-        "volume": [1000, 1000, 2000, 2000, 3000, 3000],
-    })
+    bs_full_df = pd.concat([
+        _make_5m_day_bars("2026-12-07"),
+        _make_5m_day_bars("2026-12-08"),
+        _make_5m_day_bars("2026-12-09"),
+    ], ignore_index=True)
     monkeypatch.setattr(stock, "fetch_baostock_min", lambda *a, **kw: bs_full_df.copy())
 
     out_ok = tmp_path / "min_tail_ok.csv"
@@ -738,7 +717,7 @@ def test_query_stock_a_min_tail_gap_falls_back_and_reraises_if_all_fail(monkeypa
         file_path=str(out_ok), period="min", freq="5",
     )
     assert "Source: baostock (fallback)" in summary
-    assert len(pd.read_csv(out_ok)) == 6
+    assert len(pd.read_csv(out_ok)) == 144
 
     # 全源均尾缺 → 抛 CoverageError 且不写 CSV
     get_router().reset()
@@ -758,14 +737,10 @@ def test_query_stock_a_min_weekend_tail_does_not_false_coverage_error(monkeypatc
     from local_datasource.providers.router import get_router
 
     get_router().reset()
-    days = []
-    for d in ("2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"):
-        days.extend([f"{d} 09:35:00", f"{d} 15:00:00"])
-    sina_df = pd.DataFrame({
-        "day": days,
-        "open": [10.0] * len(days), "high": [10.1] * len(days),
-        "low": [9.9] * len(days), "close": [10.05] * len(days), "volume": [100] * len(days),
-    })
+    sina_df = pd.concat([
+        _make_5m_day_bars(d)
+        for d in ("2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11")
+    ], ignore_index=True).rename(columns={"datetime": "day"})
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: sina_df.copy())
 
     out_path = tmp_path / "min_weekend_tail.csv"
@@ -773,7 +748,7 @@ def test_query_stock_a_min_weekend_tail_does_not_false_coverage_error(monkeypatc
         "600519", market="a", start_date="2026-12-07", end_date="2026-12-13",
         file_path=str(out_path), period="min", freq="5",
     )
-    assert f"Rows: {len(days)}" in summary
+    assert f"Rows: {len(sina_df)}" in summary
     assert out_path.exists()
 
 
@@ -902,18 +877,11 @@ def test_query_stock_a_min_first_day_1025_truncation_falls_back_to_baostock(monk
     })
     monkeypatch.setattr(stock, "fetch_tencent_http_min", lambda *a, **kw: tx_df.copy())
 
-    bs_df = pd.DataFrame({
-        "datetime": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-            "2026-12-09 09:35:00", "2026-12-09 15:00:00",
-        ],
-        "open": [10.0, 10.05, 10.1, 10.15, 10.2, 10.25],
-        "high": [10.1, 10.15, 10.2, 10.25, 10.3, 10.35],
-        "low": [9.9, 9.95, 10.0, 10.05, 10.1, 10.15],
-        "close": [10.05, 10.1, 10.15, 10.2, 10.25, 10.3],
-        "volume": [1000, 1000, 2000, 2000, 3000, 3000],
-    })
+    bs_df = pd.concat([
+        _make_5m_day_bars("2026-12-07"),
+        _make_5m_day_bars("2026-12-08"),
+        _make_5m_day_bars("2026-12-09"),
+    ], ignore_index=True)
     monkeypatch.setattr(stock, "fetch_baostock_min", lambda *a, **kw: bs_df.copy())
 
     out_path = tmp_path / "min_1025_trunc.csv"
@@ -938,32 +906,18 @@ def test_query_stock_a_min_closed_tail_0935_truncation_falls_back_to_baostock(mo
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _fail)
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
 
-    tx_df = pd.DataFrame({
-        "datetime": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-            "2026-12-09 09:35:00",
-        ],
-        "open": [10.0, 10.05, 10.1, 10.15, 10.2],
-        "high": [10.1, 10.15, 10.2, 10.25, 10.3],
-        "low": [9.9, 9.95, 10.0, 10.05, 10.1],
-        "close": [10.0, 10.05, 10.1, 10.15, 10.2],
-        "volume": [100, 100, 100, 100, 100],
-    })
+    tx_df = pd.concat([
+        _make_5m_day_bars("2026-12-07"),
+        _make_5m_day_bars("2026-12-08"),
+        _make_5m_day_bars("2026-12-09").iloc[:1],
+    ], ignore_index=True)
     monkeypatch.setattr(stock, "fetch_tencent_http_min", lambda *a, **kw: tx_df.copy())
 
-    bs_df = pd.DataFrame({
-        "datetime": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-            "2026-12-09 09:35:00", "2026-12-09 15:00:00",
-        ],
-        "open": [10.0, 10.05, 10.1, 10.15, 10.2, 10.25],
-        "high": [10.1, 10.15, 10.2, 10.25, 10.3, 10.35],
-        "low": [9.9, 9.95, 10.0, 10.05, 10.1, 10.15],
-        "close": [10.05, 10.1, 10.15, 10.2, 10.25, 10.3],
-        "volume": [1000, 1000, 2000, 2000, 3000, 3000],
-    })
+    bs_df = pd.concat([
+        _make_5m_day_bars("2026-12-07"),
+        _make_5m_day_bars("2026-12-08"),
+        _make_5m_day_bars("2026-12-09"),
+    ], ignore_index=True)
     monkeypatch.setattr(stock, "fetch_baostock_min", lambda *a, **kw: bs_df.copy())
 
     out_path = tmp_path / "min_0935_tail_trunc.csv"
@@ -976,35 +930,24 @@ def test_query_stock_a_min_closed_tail_0935_truncation_falls_back_to_baostock(mo
 
 
 def test_query_stock_a_min_intraday_live_passes_without_false_coverage_error(monkeypatch, tmp_path):
-    """盘中实时查询放行：end_date == today 且当前时间为 10:30:00，数据到 10:25:00 → 正常通过不误报。"""
-    from datetime import datetime as real_datetime
+    """盘中实时查询放行：end_date == today 且当前时间为 10:30:00，数据到 10:30:00 → 正常通过不误报。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
     from local_datasource.providers import common
     from local_datasource.providers.router import get_router
 
     get_router().reset()
+    cn_tz = timezone(timedelta(hours=8))
+    live_now = lambda: real_datetime(2026, 12, 9, 10, 30, 0, tzinfo=cn_tz)
+    monkeypatch.setattr(common, "cn_now", live_now)
 
-    class FakeDatetime:
-        @classmethod
-        def now(cls):
-            return real_datetime(2026, 12, 9, 10, 30, 0)
-
-        @classmethod
-        def strptime(cls, *args, **kwargs):
-            return real_datetime.strptime(*args, **kwargs)
-
-    monkeypatch.setattr(common, "datetime", FakeDatetime)
-
+    slots = common.expected_cn_minute_slots("2026-12-07", "2026-12-09", freq="5", now_fn=live_now)
     sina_df = pd.DataFrame({
-        "day": [
-            "2026-12-07 09:35:00", "2026-12-07 15:00:00",
-            "2026-12-08 09:35:00", "2026-12-08 15:00:00",
-            "2026-12-09 09:35:00", "2026-12-09 10:25:00",
-        ],
-        "open": [10.0, 10.05, 10.1, 10.15, 10.2, 10.25],
-        "high": [10.1, 10.15, 10.2, 10.25, 10.3, 10.35],
-        "low": [9.9, 9.95, 10.0, 10.05, 10.1, 10.15],
-        "close": [10.0, 10.05, 10.1, 10.15, 10.2, 10.25],
-        "volume": [100, 100, 100, 100, 100, 100],
+        "day": slots,
+        "open": [10.0] * len(slots),
+        "high": [10.1] * len(slots),
+        "low": [9.9] * len(slots),
+        "close": [10.05] * len(slots),
+        "volume": [100] * len(slots),
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: sina_df.copy())
 
@@ -1013,8 +956,8 @@ def test_query_stock_a_min_intraday_live_passes_without_false_coverage_error(mon
         "600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
         file_path=str(out_path), period="min", freq="5",
     )
-    assert "Rows: 6" in summary
-    assert pd.read_csv(file_path)["datetime"].iloc[-1] == "2026-12-09 10:25:00"
+    assert f"Rows: {len(slots)}" in summary
+    assert pd.read_csv(file_path)["datetime"].iloc[-1] == "2026-12-09 10:30:00"
 
 
 def test_query_stock_tencent_out_of_window_middle_page_switches_and_preserves_prices(monkeypatch, tmp_path):
@@ -1222,6 +1165,147 @@ def test_query_stock_tencent_intra_page_price_conflict_switches_source(monkeypat
     df = pd.read_csv(file_path)
     assert len(df) == 1
     assert df["close"].iloc[0] == pytest.approx(1510.0)
+
+
+def test_query_stock_a_min_afternoon_gap_and_duplicate_padding(monkeypatch, tmp_path):
+    """5m 午后缺段与重复凑数：缺下午 23 根或重复 15:00 凑满 48 行均必须拒绝并切源，全源缺则不落盘。"""
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.common import CoverageError
+    from local_datasource.providers.router import get_router
+
+    day = "2026-12-07"
+    full_48 = _make_5m_day_bars(day)
+    # 完整上午 24 根 + 15:00 (共 25 根，缺下午 23 根)
+    am_plus_1500 = pd.concat([full_48.iloc[:24], full_48.iloc[[-1]]], ignore_index=True)
+    assert len(am_plus_1500) == 25
+    # 25 个唯一槽 + 23 条重复 15:00 凑满 48 行
+    padded_48 = pd.concat([am_plus_1500] + [full_48.iloc[[-1]]] * 23, ignore_index=True)
+    assert len(padded_48) == 48
+
+    # 1) 完整 48 根通过
+    get_router().reset()
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: full_48.rename(columns={"datetime": "day"}))
+    ok_path = tmp_path / "ok_48.csv"
+    _, summary_ok = query_stock(
+        "600519", market="a", start_date=day, end_date=day,
+        file_path=str(ok_path), period="min", freq="5",
+    )
+    assert "Rows: 48" in summary_ok
+    assert len(pd.read_csv(ok_path)) == 48
+
+    # 2) 新浪返回 25 根(缺下午 23 根)，东财/腾讯失败 → 切到 Baostock 并写出 48 根
+    get_router().reset()
+    bs_calls = []
+
+    def _fail(*a, **kw):
+        raise ConnectionError("down")
+
+    def _bs_full(*a, **kw):
+        bs_calls.append(1)
+        return full_48.copy()
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: am_plus_1500.rename(columns={"datetime": "day"}))
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _bs_full)
+
+    gap_path = tmp_path / "gap_fallback.csv"
+    _, summary_gap = query_stock(
+        "600519", market="a", start_date=day, end_date=day,
+        file_path=str(gap_path), period="min", freq="5",
+    )
+    assert len(bs_calls) == 1
+    assert "Source: baostock (fallback)" in summary_gap
+    assert len(pd.read_csv(gap_path)) == 48
+
+    # 3) 重复凑满 48 行(25 唯一 + 23 重复 15:00) → 依然拒绝并切到 Baostock
+    get_router().reset()
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: padded_48.rename(columns={"datetime": "day"}))
+    pad_path = tmp_path / "padded_fallback.csv"
+    _, summary_pad = query_stock(
+        "600519", market="a", start_date=day, end_date=day,
+        file_path=str(pad_path), period="min", freq="5",
+    )
+    assert len(bs_calls) == 2
+    assert "Source: baostock (fallback)" in summary_pad
+    assert len(pd.read_csv(pad_path)) == 48
+
+    # 4) 全源都有同一午后缺口 → 抛 CoverageError 且目标 CSV 不落盘
+    get_router().reset()
+    monkeypatch.setattr(stock, "fetch_baostock_min", lambda *a, **kw: am_plus_1500.copy())
+    all_gap_path = tmp_path / "all_gap_fail.csv"
+    with pytest.raises(CoverageError, match="补数"):
+        query_stock(
+            "600519", market="a", start_date=day, end_date=day,
+            file_path=str(all_gap_path), period="min", freq="5",
+        )
+    assert not all_gap_path.exists()
+
+
+def test_query_stock_a_min_premarket_0840_accepts_yesterday_without_today(monkeypatch, tmp_path):
+    """北京时间 08:40 盘前查询 昨天~今天：尚无任何已结束 bar，仅提供昨天完整 48 根即通过。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    cn_tz = timezone(timedelta(hours=8))
+    monkeypatch.setattr(common, "cn_now", lambda: real_datetime(2026, 12, 8, 8, 40, 0, tzinfo=cn_tz), raising=False)
+
+    def _fail(*a, **kw):
+        raise ConnectionError("down")
+
+    # 仅提供昨天 2026-12-07 完整 48 根
+    yest_df = _make_5m_day_bars("2026-12-07").rename(columns={"datetime": "day"})
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: yest_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _fail)
+
+    out_path = tmp_path / "premarket_0840.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date="2026-12-07", end_date="2026-12-08",
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert "Rows: 48" in summary
+    assert len(pd.read_csv(out_path)) == 48
+
+
+def test_query_stock_a_min_suspended_days_evidence(monkeypatch, tmp_path):
+    """独立停牌证据对照：3 天缺中间 1 天，不传 suspended_days 拒绝并报错，传入则豁免通过。"""
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.common import CoverageError
+    from local_datasource.providers.router import get_router
+
+    halt_df = pd.concat([_make_5m_day_bars("2026-12-07"), _make_5m_day_bars("2026-12-09")], ignore_index=True)
+
+    def _fail(*a, **kw):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda *a, **kw: halt_df.rename(columns={"datetime": "day"}))
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_min", _fail)
+
+    get_router().reset()
+    no_ev_path = tmp_path / "no_suspended_ev.csv"
+    with pytest.raises(CoverageError, match="补数"):
+        query_stock(
+            "600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+            file_path=str(no_ev_path), period="min", freq="5",
+        )
+    assert not no_ev_path.exists()
+
+    get_router().reset()
+    with_ev_path = tmp_path / "with_suspended_ev.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(with_ev_path), period="min", freq="5",
+        suspended_days={"2026-12-08"},
+    )
+    assert "Rows: 96" in summary
+    assert len(pd.read_csv(with_ev_path)) == 96
+
 
 
 

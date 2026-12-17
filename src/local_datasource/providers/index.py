@@ -15,7 +15,7 @@ from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     fetch_tencent_minute,
     fetch_yahoo_daily,
-    guard_minute_depth,
+    guard_cn_minute_slots,
     require_minute_range,
     to_compact_date,
     validate_period,
@@ -114,7 +114,10 @@ def _query_index_min(
         if raw is not None and not raw.empty:
             raw = raw.rename(columns=_EM_MIN_COLS)
             if "datetime" in raw.columns:
-                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财", end_date=end_date, freq=freq)
+                guard_cn_minute_slots(
+                    raw, start_date, end_date, freq=freq,
+                    dt_col="datetime", source="东财", bar_stamp="end",
+                )
         return map_direct(
             raw,
             "index_min",
@@ -125,7 +128,10 @@ def _query_index_min(
     def _fetch_tx_min():
         raw = fetch_tencent_http_min(code, freq=freq_str)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯", end_date=end_date, freq=freq)
+            guard_cn_minute_slots(
+                raw, start_date, end_date, freq=freq,
+                dt_col="datetime", source="腾讯", bar_stamp="end",
+            )
         return map_direct(
             raw,
             "index_min",

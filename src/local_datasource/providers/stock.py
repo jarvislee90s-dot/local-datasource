@@ -16,7 +16,7 @@ from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     fetch_tencent_minute,
     fetch_yahoo_daily,
-    guard_minute_depth,
+    guard_cn_minute_slots,
     require_minute_range,
     validate_period,
 )
@@ -149,6 +149,7 @@ def _query_stock_a_min(
     end_date: str,
     file_path: str,
     freq: str,
+    suspended_days: set[str] | None = None,
 ) -> tuple[str, str]:
     require_minute_range(start_date, end_date)
     guard_preflight_minute_span(freq, start_date, end_date)
@@ -169,7 +170,11 @@ def _query_stock_a_min(
         if raw is not None and not raw.empty:
             raw = raw.rename(columns=_EM_MIN_COLS)
             if "datetime" in raw.columns:
-                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财", end_date=end_date, freq=freq)
+                guard_cn_minute_slots(
+                    raw, start_date, end_date, freq=freq,
+                    dt_col="datetime", source="东财", bar_stamp="end",
+                    suspended_days=suspended_days,
+                )
         return map_transform(
             raw,
             "stock_min",
@@ -181,7 +186,11 @@ def _query_stock_a_min(
     def _fetch_tx_min() -> pd.DataFrame:
         raw = fetch_tencent_http_min(symbol, freq=freq_str)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯", end_date=end_date, freq=freq)
+            guard_cn_minute_slots(
+                raw, start_date, end_date, freq=freq,
+                dt_col="datetime", source="腾讯", bar_stamp="end",
+                suspended_days=suspended_days,
+            )
         return map_transform(
             raw,
             "stock_min",
@@ -193,7 +202,11 @@ def _query_stock_a_min(
     def _fetch_bs_min() -> pd.DataFrame:
         raw = fetch_baostock_min(bs_sym, freq=freq_str, start_date=start_date, end_date=end_date, adjust="none")
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="Baostock", end_date=end_date, freq=freq)
+            guard_cn_minute_slots(
+                raw, start_date, end_date, freq=freq,
+                dt_col="datetime", source="Baostock", bar_stamp="end",
+                suspended_days=suspended_days,
+            )
         return map_direct(
             raw,
             "stock_min",
@@ -205,7 +218,9 @@ def _query_stock_a_min(
         SourceCandidate(
             vendor="sina",
             region="cn",
-            fetcher=lambda: fetch_tencent_minute(symbol, freq, start_date, end_date),
+            fetcher=lambda: fetch_tencent_minute(
+                symbol, freq, start_date, end_date, suspended_days=suspended_days
+            ),
         ),
         SourceCandidate(
             vendor="eastmoney",
@@ -459,6 +474,7 @@ def query_stock(
     period: str = "daily",
     freq: str = "1",
     listing_date: str | None = None,
+    suspended_days: set[str] | None = None,
 ) -> tuple[str, str]:
     """查询指定市场的股票历史行情并输出 CSV。
 
@@ -472,12 +488,15 @@ def query_stock(
         period: ``daily`` 默认 / ``min``(仅 A 股,多源故障切换)
         freq: 分钟粒度 1/5/15/30/60,默认 1
         listing_date: 可选上市日期 ``YYYY-MM-DD``，用于放行上市前空页
+        suspended_days: 可选停牌日期集合（仅 min 模式用于独立停牌证据豁免）
     """
     validate_period(period)
     if period == "min":
         if market != "a":
             raise ValueError("period=min 仅支持 A 股(腾讯源),港股/美股请用 period=daily")
-        return _query_stock_a_min(ticker, start_date, end_date, file_path, freq)
+        return _query_stock_a_min(
+            ticker, start_date, end_date, file_path, freq, suspended_days=suspended_days
+        )
 
     start_fmt = datetime.strptime(start_date, "%Y-%m-%d").strftime("%Y%m%d")
     end_fmt = datetime.strptime(end_date, "%Y-%m-%d").strftime("%Y%m%d")

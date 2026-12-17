@@ -6,7 +6,8 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Callable, Literal
 
 import akshare as ak
 import pandas as pd
@@ -202,6 +203,21 @@ _CN_MARKET_HOLIDAYS: frozenset[str] = frozenset({
 })
 
 
+try:
+    from zoneinfo import ZoneInfo
+
+    _CN_TZ: tzinfo = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - Windows 无 tzdata 时回落 UTC+8
+    _CN_TZ = timezone(timedelta(hours=8))
+
+_CN_VERIFIED_YEARS: frozenset[int] = frozenset({2025, 2026})
+
+
+def cn_now() -> datetime:
+    """返回带 Asia/Shanghai（或 UTC+8 回落）时区的当前北京时间。"""
+    return datetime.now(_CN_TZ)
+
+
 def is_cn_trading_day(day: str | pd.Timestamp) -> bool:
     """判断给定日期是否为 A 股交易日（非周末且不在官方休市日历内）。"""
     ts = pd.Timestamp(day)
@@ -213,89 +229,172 @@ def guard_minute_depth(
     start_date: str,
     dt_col: str = "datetime",
     source: str = "腾讯",
-    end_date: str | None = None,
-    freq: str = "1",
-    suspended_days: set[str] | None = None,
 ) -> None:
-    """分钟深度守卫:按官方交易日历逐交易日校验覆盖完整性与开/收盘时段。
+    """分钟深度守卫（期货 / Yahoo 专用）: 校验返回数据最早时间戳是否覆盖请求起点。
 
-    - 缺日检查:覆盖前导/中间/尾部所有期望交易日(排除周末、官方休市及调用方传入的 suspended_days 独立停牌证据)。
-    - 逐日交易时段开/收盘检查:
-      - 开盘首根:当日最早时间戳不得晚于 ``09:30 + freq_min``;
-      - 收盘末根(当传入 end_date 且该日已收盘时):当日最晚时间戳不得早于 ``15:00 - freq_min``。
+    - 若 start_date 到 earliest_day 之间全部为周末（周六/周日），不误报 CoverageError。
+    - 绝不把 A 股 09:30-11:30 / 13:00-15:00 时段规则套给期货夜盘或美股 Yahoo。
     - 空表不在此报错,由上层统一抛 No data。
     """
     if df.empty:
         return
-    times = pd.to_datetime(df[dt_col])
-    valid_times = times.dropna()
-    if valid_times.empty:
+    times = pd.to_datetime(df[dt_col]).dropna()
+    if times.empty:
         return
-    day_series = times.dt.strftime("%Y-%m-%d")
-    actual_days = set(day_series.dropna())
-    earliest_ts = valid_times.min()
-    latest_ts = valid_times.max()
+    earliest_ts = times.min()
+    latest_ts = times.max()
     earliest_day = earliest_ts.strftime("%Y-%m-%d")
     latest_day = latest_ts.strftime("%Y-%m-%d")
-
-    try:
-        freq_min = int(str(freq).lstrip("m"))
-    except (TypeError, ValueError):
-        freq_min = 1
-    if freq_min not in (1, 5, 15, 30, 60):
-        freq_min = 1
-
-    first_bar_deadline = (
-        pd.Timestamp("2000-01-01 09:30:00") + pd.Timedelta(minutes=freq_min)
-    ).strftime("%H:%M:%S")
-    last_bar_floor = (
-        pd.Timestamp("2000-01-01 15:00:00") - pd.Timedelta(minutes=freq_min)
-    ).strftime("%H:%M:%S")
-
     start_str = start_date[:10]
-    now = datetime.now()
-    today = now.strftime("%Y-%m-%d")
-    if end_date:
-        effective_end = min(end_date[:10], today)
-    else:
-        effective_end = max(start_str, latest_day)
-
-    if start_str > effective_end:
-        return
-
-    suspended = suspended_days or set()
-    expected_days = [
-        d.strftime("%Y-%m-%d")
-        for d in pd.date_range(start_str, effective_end, freq="D")
-        if is_cn_trading_day(d) and d.strftime("%Y-%m-%d") not in suspended
-    ]
-
-    # 1. 缺日检查（前导/中间/尾部全部覆盖）
-    missing_days = [d for d in expected_days if d not in actual_days]
-    if missing_days:
-        raise CoverageError(
-            f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
-            f"缺失交易日 {missing_days[:5]}, 请从 Wind/终端导出 Excel 提供补数"
-        )
-
-    # 2. 逐日交易时段开/收盘检查
-    for d in expected_days:
-        day_times = times[day_series == d]
-        day_first = day_times.min()
-        if day_first.strftime("%H:%M:%S") > first_bar_deadline:
+    if start_str < earliest_day:
+        gap_days = pd.date_range(start_str, earliest_day, freq="D")[:-1]
+        if any(d.weekday() < 5 for d in gap_days):
             raise CoverageError(
                 f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
-                f"{d} 起点 {day_first.strftime('%Y-%m-%d %H:%M:%S')} 晚于开盘首根允许时间 {first_bar_deadline}(疑似被截断), "
-                f"请从 Wind/终端导出 Excel 提供补数"
+                f"请求起点 {start_str} 早于实际覆盖, 请从 Wind/终端导出 Excel 提供补数"
             )
-        if end_date and (d < today or (d == today and now.strftime("%H:%M:%S") >= "15:05:00")):
-            day_last = day_times.max()
-            if day_last.strftime("%H:%M:%S") < last_bar_floor:
-                raise CoverageError(
-                    f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
-                    f"{d} 尾盘仅至 {day_last.strftime('%Y-%m-%d %H:%M:%S')} 早于收盘阈值 {last_bar_floor}(疑似被截断), "
-                    f"请从 Wind/终端导出 Excel 提供补数"
-                )
+
+
+def _parse_freq_minutes(freq: str | int) -> int:
+    s = str(freq).strip().lower()
+    if s.endswith("min"):
+        s = s[:-3]
+    elif s.endswith("m"):
+        s = s[:-1]
+    elif s.startswith("m"):
+        s = s[1:]
+    try:
+        val = int(s)
+    except ValueError as e:
+        raise ValueError(f"Unsupported minute freq: {freq}") from e
+    if val not in (1, 5, 15, 30, 60):
+        raise ValueError(f"Unsupported minute freq: {freq}")
+    return val
+
+
+def expected_cn_minute_slots(
+    start_date: str,
+    end_date: str,
+    freq: str = "1",
+    *,
+    bar_stamp: Literal["end", "start"] = "end",
+    now_fn: Callable[[], datetime] | None = None,
+    suspended_days: set[str] | None = None,
+    suspended_slots: set[str] | None = None,
+) -> list[str]:
+    """生成 A 股在 [start_date, end_date] 区间内应有的交易时间槽列表（YYYY-MM-DD HH:MM:SS）。"""
+    if bar_stamp not in ("end", "start"):
+        raise ValueError(f"Unsupported bar_stamp: {bar_stamp}")
+    freq_min = _parse_freq_minutes(freq)
+
+    raw_now = now_fn() if now_fn is not None else cn_now()
+    now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
+    today_sh = now_sh.strftime("%Y-%m-%d")
+    now_hms = now_sh.strftime("%H:%M:%S")
+
+    start_str = start_date[:10]
+    effective_end = min(end_date[:10], today_sh)
+    if start_str > effective_end:
+        return []
+
+    start_year = int(start_str[:4])
+    end_year = int(effective_end[:4])
+    unverified = [y for y in range(start_year, end_year + 1) if y not in _CN_VERIFIED_YEARS]
+    if unverified:
+        raise CoverageError(
+            f"A 股休市日历未核实 {unverified} 年（仅核实 {sorted(_CN_VERIFIED_YEARS)}），"
+            f"无法校验 {start_str} 至 {effective_end} 分钟覆盖完整性，请从 Wind/终端导出 Excel 提供补数"
+        )
+
+    susp_days = suspended_days or set()
+    susp_slots = suspended_slots or set()
+
+    n_am = 120 // freq_min
+    n_pm = 120 // freq_min
+    am_base = pd.Timestamp("2000-01-01 09:30:00")
+    pm_base = pd.Timestamp("2000-01-01 13:00:00")
+
+    # 预先构造单日 (stamp_hms, end_hms) 模板：上午与下午分别独立生成，绝不跨午休
+    day_template: list[tuple[str, str]] = []
+    if bar_stamp == "end":
+        for k in range(1, n_am + 1):
+            t = (am_base + pd.Timedelta(minutes=k * freq_min)).strftime("%H:%M:%S")
+            day_template.append((t, t))
+        for k in range(1, n_pm + 1):
+            t = (pm_base + pd.Timedelta(minutes=k * freq_min)).strftime("%H:%M:%S")
+            day_template.append((t, t))
+    else:
+        for k in range(n_am):
+            ts_start = am_base + pd.Timedelta(minutes=k * freq_min)
+            ts_end = ts_start + pd.Timedelta(minutes=freq_min)
+            day_template.append((ts_start.strftime("%H:%M:%S"), ts_end.strftime("%H:%M:%S")))
+        for k in range(n_pm):
+            ts_start = pm_base + pd.Timedelta(minutes=k * freq_min)
+            ts_end = ts_start + pd.Timedelta(minutes=freq_min)
+            day_template.append((ts_start.strftime("%H:%M:%S"), ts_end.strftime("%H:%M:%S")))
+
+    expected: list[str] = []
+    for d in pd.date_range(start_str, effective_end, freq="D"):
+        d_str = d.strftime("%Y-%m-%d")
+        if not is_cn_trading_day(d) or d_str in susp_days:
+            continue
+        is_today = d_str == today_sh
+        for stamp_hms, end_hms in day_template:
+            if is_today and end_hms > now_hms:
+                continue
+            slot = f"{d_str} {stamp_hms}"
+            if slot in susp_slots:
+                continue
+            expected.append(slot)
+    return expected
+
+
+def guard_cn_minute_slots(
+    df: pd.DataFrame,
+    start_date: str,
+    end_date: str,
+    freq: str = "1",
+    *,
+    dt_col: str = "datetime",
+    source: str = "新浪",
+    bar_stamp: Literal["end", "start"] = "end",
+    now_fn: Callable[[], datetime] | None = None,
+    suspended_days: set[str] | None = None,
+    suspended_slots: set[str] | None = None,
+) -> None:
+    """A 股分钟时间槽守卫：按应有交易时间槽集合精确校验覆盖完整性。
+
+    - 空表不在此报错，交由上层抛 No data。
+    - 实际时间戳按唯一集合比较，重复 bar 绝不抵消缺口。
+    """
+    if df.empty:
+        return
+    times = pd.to_datetime(df[dt_col]).dropna()
+    if times.empty:
+        return
+
+    expected = expected_cn_minute_slots(
+        start_date,
+        end_date,
+        freq=freq,
+        bar_stamp=bar_stamp,
+        now_fn=now_fn,
+        suspended_days=suspended_days,
+        suspended_slots=suspended_slots,
+    )
+    if not expected:
+        return
+
+    actual = set(times.dt.strftime("%Y-%m-%d %H:%M:%S"))
+    missing = [s for s in expected if s not in actual]
+    if missing:
+        earliest_day = times.min().strftime("%Y-%m-%d")
+        latest_day = times.max().strftime("%Y-%m-%d")
+        raise CoverageError(
+            f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
+            f"缺失 {len(missing)} 个交易时间槽(首个缺失: {missing[0]}), "
+            f"请从 Wind/终端导出 Excel 提供补数"
+        )
 
 
 def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
@@ -307,14 +406,32 @@ def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
     return datetime.strptime(date_str, "%Y-%m-%d").strftime("%Y%m%d")
 
 
-def fetch_tencent_minute(symbol: str, freq: str, start_date: str, end_date: str) -> pd.DataFrame:
+def fetch_tencent_minute(
+    symbol: str,
+    freq: str,
+    start_date: str,
+    end_date: str,
+    *,
+    now_fn: Callable[[], datetime] | None = None,
+    suspended_days: set[str] | None = None,
+) -> pd.DataFrame:
     """新浪分钟通用路径(个股/指数/ETF 共用):拉取→列名归一→守卫→区间过滤。
 
     返回 DataFrame 含 ``datetime`` 列;过滤后为空时抛 ValueError。
     """
     df = ak.stock_zh_a_hist_min_sina(symbol=symbol, period=freq, adjust="")
     df = df.rename(columns={"day": "datetime"})
-    guard_minute_depth(df, start_date, source="新浪", end_date=end_date, freq=freq)
+    guard_cn_minute_slots(
+        df,
+        start_date,
+        end_date,
+        freq=freq,
+        dt_col="datetime",
+        source="新浪",
+        bar_stamp="end",
+        now_fn=now_fn,
+        suspended_days=suspended_days,
+    )
     df = filter_by_datetime(df, start_date, end_date)
     if df.empty:
         raise ValueError(f"No minute data for {symbol} between {start_date} and {end_date}")

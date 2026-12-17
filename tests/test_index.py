@@ -98,14 +98,17 @@ def test_query_index_min_guard(monkeypatch, tmp_path):
 
 def test_query_index_min_happy(monkeypatch, tmp_path):
     from local_datasource.providers import common
+
+    slots_27 = common.expected_cn_minute_slots("2026-08-27", "2026-08-27", freq="1")
+    days = ["2026-08-26 09:31:00"] + slots_27
     fake = pd.DataFrame({
-        "day": ["2026-08-26 09:31:00", "2026-08-27 09:31:00", "2026-08-27 15:00:00"],
-        "open": [1.0, 1.05, 1.1], "close": [1.0, 1.05, 1.1],
+        "day": days,
+        "open": [1.0] * len(days), "close": [1.05] * len(days),
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     _, summary = query_index(symbol="000852", file_path=str(tmp_path / "m.csv"),
                              period="min", start_date="2026-08-27", end_date="2026-08-27")
-    assert "Rows: 2" in summary
+    assert "Rows: 240" in summary
 
 
 def test_query_index_hs_daily_falls_back_to_tencent(monkeypatch, tmp_path):
