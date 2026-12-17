@@ -184,6 +184,7 @@ def test_query_stock_a_daily_falls_back_to_yahoo_with_adj_note(monkeypatch, tmp_
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_tx", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail, raising=False)
     monkeypatch.setattr(stock, "fetch_sohu_http_daily", _fail, raising=False)
     monkeypatch.setattr(stock, "fetch_baostock_daily", _fail, raising=False)
 
@@ -295,7 +296,10 @@ def test_query_stock_a_daily_tencent_fallback_volume_is_shares(monkeypatch, tmp_
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_tx", lambda **kwargs: tx_df.copy())
 
     out_path = tmp_path / "a_tx.csv"
-    file_path, summary = query_stock("600519", market="a", start_date="2026-01-05", end_date="2026-01-05", file_path=str(out_path))
+    file_path, summary = query_stock(
+        "600519", market="a", start_date="2026-01-05", end_date="2026-01-05",
+        file_path=str(out_path), adjust="none",
+    )
     assert "Source: tencent (fallback)" in summary
     df = pd.read_csv(file_path)
     assert df["volume"].iloc[0] == 1500
@@ -385,6 +389,7 @@ def test_query_stock_yahoo_receives_auto_adjust_and_no_adj_close_required(monkey
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_tx", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
     monkeypatch.setattr(stock, "fetch_sohu_http_daily", _fail)
 
     captured = {}
@@ -530,4 +535,244 @@ def test_query_stock_us_eastmoney_sends_market_prefixed_secid(monkeypatch, tmp_p
     assert "Source: eastmoney (fallback)" in summary
     df = pd.read_csv(file_path)
     assert df["turnover"].iloc[0] == pytest.approx(0.0042)
+
+
+def test_query_stock_a_qfq_uses_tencent_http_qfqday_not_unadjusted_day(monkeypatch, tmp_path):
+    """A 股 adjust='qfq' 切到腾讯时，必须走 fetch_tencent_http_daily 读取 qfqday(70.0)，绝不能把 day(100.0) 当复权返回。"""
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_tx", lambda **kwargs: pytest.fail("qfq 不应调用有 bug 的 ak.stock_zh_a_hist_tx"))
+
+    payload = {
+        "code": 0,
+        "data": {
+            "sh600519": {
+                "day": [["2026-01-05", "100.0", "100.0", "101.0", "99.0", "100"]],
+                "qfqday": [["2026-01-05", "70.0", "70.0", "71.0", "69.0", "100"]],
+            }
+        },
+    }
+    resp = type("Resp", (), {
+        "raise_for_status": lambda self: None,
+        "json": lambda self: payload,
+    })()
+    monkeypatch.setattr(sources.requests, "get", lambda *a, **kw: resp)
+
+    out_path = tmp_path / "a_tx_qfq.csv"
+    file_path, summary = query_stock(
+        "600519", market="a", start_date="2026-01-05", end_date="2026-01-05",
+        file_path=str(out_path), adjust="qfq",
+    )
+    assert "Source: tencent (fallback)" in summary
+    df = pd.read_csv(file_path)
+    assert df["close"].iloc[0] == pytest.approx(70.0)
+    assert df["volume"].iloc[0] == 10000
+
+
+def test_query_stock_hk_and_us_sina_qfq_passthrough_and_us_hfq_skips_unsupported(monkeypatch, tmp_path):
+    """港股/美股新浪 qfq 透传 adjust='qfq'；美股 hfq 跳过不支持 hfq 的新浪/Yahoo/Stooq，切到东财。"""
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    # 1. 港股新浪 qfq 透传
+    get_router().reset()
+    hk_calls = []
+
+    def fake_hk_sina(symbol, adjust=""):
+        hk_calls.append((symbol, adjust))
+        return pd.DataFrame({
+            "date": ["2026-01-05"],
+            "open": [70.0], "high": [71.0], "low": [69.0], "close": [70.0], "volume": [1000],
+        })
+
+    monkeypatch.setattr(stock.ak, "stock_hk_hist_sina", fake_hk_sina)
+    hk_path, hk_summary = query_stock(
+        "00700", market="hk", start_date="2026-01-05", end_date="2026-01-05",
+        file_path=str(tmp_path / "hk_sina_qfq.csv"), adjust="qfq",
+    )
+    assert hk_calls == [("00700", "qfq")]
+    assert pd.read_csv(hk_path)["close"].iloc[0] == pytest.approx(70.0)
+
+    # 2. 美股新浪 qfq 透传
+    get_router().reset()
+    us_calls = []
+
+    def fake_us_sina(symbol, adjust=""):
+        us_calls.append((symbol, adjust))
+        return pd.DataFrame({
+            "date": ["2026-01-05"],
+            "open": [70.0], "high": [71.0], "low": [69.0], "close": [70.0], "volume": [1000],
+        })
+
+    monkeypatch.setattr(stock.ak, "stock_us_hist_sina", fake_us_sina)
+    us_path, us_summary = query_stock(
+        "AAPL", market="us", start_date="2026-01-05", end_date="2026-01-05",
+        file_path=str(tmp_path / "us_sina_qfq.csv"), adjust="qfq",
+    )
+    assert us_calls == [("AAPL", "qfq")]
+    assert pd.read_csv(us_path)["close"].iloc[0] == pytest.approx(70.0)
+
+    # 3. 美股 hfq：新浪/Yahoo/Stooq 均不加入候选，切到东财
+    get_router().reset()
+    monkeypatch.setattr(stock.ak, "stock_us_hist_sina", lambda **kw: pytest.fail("hfq 不应调用新浪"))
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", lambda *a, **kw: pytest.fail("hfq 不应调用 Yahoo"))
+    monkeypatch.setattr(stock, "fetch_stooq_daily", lambda *a, **kw: pytest.fail("hfq 不应调用 Stooq"))
+    monkeypatch.setattr(stock.ak, "stock_us_hist_em", lambda **kw: pd.DataFrame({
+        "日期": ["2026-01-05"],
+        "开盘": [300.0], "最高": [305.0], "最低": [298.0], "收盘": [302.0],
+        "成交量": [1000], "换手率": [0.5],
+    }), raising=False)
+
+    hfq_path, hfq_summary = query_stock(
+        "AAPL", market="us", start_date="2026-01-05", end_date="2026-01-05",
+        file_path=str(tmp_path / "us_hfq.csv"), adjust="hfq",
+    )
+    assert "Source: eastmoney" in hfq_summary
+    assert pd.read_csv(hfq_path)["close"].iloc[0] == pytest.approx(302.0)
+
+
+def test_query_stock_a_min_same_day_start_truncation_falls_back_to_baostock(monkeypatch, tmp_path):
+    """同日起点截断：请求 2026-12-07 ~ 2026-12-09，腾讯只回 12-07 14:55 一根 → 拒绝腾讯并切到 Baostock。"""
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+
+    tx_df = pd.DataFrame({
+        "datetime": ["2026-12-07 14:55:00", "2026-12-09 15:00:00"],
+        "open": [10.0, 10.2], "high": [10.1, 10.3], "low": [9.9, 10.1], "close": [10.0, 10.2], "volume": [100, 100],
+    })
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", lambda *a, **kw: tx_df.copy())
+
+    bs_called = []
+
+    def fake_bs_min(symbol, freq, start_date, end_date, adjust="none"):
+        bs_called.append((symbol, start_date, end_date))
+        return pd.DataFrame({
+            "datetime": ["2026-12-07 09:35:00", "2026-12-08 15:00:00", "2026-12-09 15:00:00"],
+            "open": [10.0, 10.1, 10.2],
+            "high": [10.1, 10.2, 10.3],
+            "low": [9.9, 10.0, 10.1],
+            "close": [10.05, 10.15, 10.25],
+            "volume": [1000, 2000, 3000],
+        })
+
+    monkeypatch.setattr(stock, "fetch_baostock_min", fake_bs_min)
+
+    out_path = tmp_path / "min_same_day_trunc.csv"
+    file_path, summary = query_stock(
+        "600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert len(bs_called) == 1
+    assert "Source: baostock (fallback)" in summary
+    df = pd.read_csv(file_path)
+    assert len(df) == 3
+    assert df["datetime"].iloc[0] == "2026-12-07 09:35:00"
+    assert df["datetime"].iloc[-1] == "2026-12-09 15:00:00"
+
+
+def test_query_stock_a_min_tail_gap_falls_back_and_reraises_if_all_fail(monkeypatch, tmp_path):
+    """尾部缺段：请求 2026-12-07 ~ 2026-12-09，腾讯仅覆盖 12-07 → 切到 Baostock；若全源均尾缺则抛 CoverageError 不写 CSV。"""
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.common import CoverageError
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_min_em", _fail)
+
+    tx_df = pd.DataFrame({
+        "datetime": ["2026-12-07 09:35:00", "2026-12-07 15:00:00"],
+        "open": [10.0, 10.1], "high": [10.1, 10.2], "low": [9.9, 10.0], "close": [10.05, 10.15], "volume": [100, 100],
+    })
+    monkeypatch.setattr(stock, "fetch_tencent_http_min", lambda *a, **kw: tx_df.copy())
+
+    bs_full_df = pd.DataFrame({
+        "datetime": ["2026-12-07 09:35:00", "2026-12-08 15:00:00", "2026-12-09 15:00:00"],
+        "open": [10.0, 10.1, 10.2], "high": [10.1, 10.2, 10.3], "low": [9.9, 10.0, 10.1], "close": [10.05, 10.15, 10.25],
+        "volume": [1000, 2000, 3000],
+    })
+    monkeypatch.setattr(stock, "fetch_baostock_min", lambda *a, **kw: bs_full_df.copy())
+
+    out_ok = tmp_path / "min_tail_ok.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(out_ok), period="min", freq="5",
+    )
+    assert "Source: baostock (fallback)" in summary
+    assert len(pd.read_csv(out_ok)) == 3
+
+    # 全源均尾缺 → 抛 CoverageError 且不写 CSV
+    get_router().reset()
+    monkeypatch.setattr(stock, "fetch_baostock_min", lambda *a, **kw: tx_df.copy())
+    out_fail = tmp_path / "min_tail_fail.csv"
+    with pytest.raises(CoverageError, match="补数"):
+        query_stock(
+            "600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+            file_path=str(out_fail), period="min", freq="5",
+        )
+    assert not out_fail.exists()
+
+
+def test_query_stock_a_min_weekend_tail_does_not_false_coverage_error(monkeypatch, tmp_path):
+    """正常周末休市：请求 2026-12-07(周一) ~ 2026-12-13(周日)，覆盖至 2026-12-11(周五) 15:00:00 → 正常通过不误报。"""
+    from local_datasource.providers import common
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    sina_df = pd.DataFrame({
+        "day": ["2026-12-07 09:35:00", "2026-12-11 15:00:00"],
+        "open": [10.0, 10.5], "high": [10.1, 10.6], "low": [9.9, 10.4], "close": [10.05, 10.55], "volume": [100, 200],
+    })
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: sina_df.copy())
+
+    out_path = tmp_path / "min_weekend_tail.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date="2026-12-07", end_date="2026-12-13",
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert "Rows: 2" in summary
+    assert out_path.exists()
+
+
+def test_query_stock_a_min_intraday_halt_does_not_false_coverage_error(monkeypatch, tmp_path):
+    """正常停牌/盘中休市：原始数据含 12-04 15:00、12-07 13:05、12-10 09:35 → 证明首日上午停牌且 8-9 日停牌/休市，不误报。"""
+    from local_datasource.providers import common
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    sina_df = pd.DataFrame({
+        "day": ["2026-12-04 15:00:00", "2026-12-07 13:05:00", "2026-12-10 09:35:00"],
+        "open": [9.9, 10.0, 10.1], "high": [10.0, 10.1, 10.2], "low": [9.8, 9.9, 10.0],
+        "close": [9.95, 10.05, 10.15], "volume": [100, 200, 300],
+    })
+    monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: sina_df.copy())
+
+    out_path = tmp_path / "min_halt.csv"
+    _, summary = query_stock(
+        "600519", market="a", start_date="2026-12-07", end_date="2026-12-09",
+        file_path=str(out_path), period="min", freq="5",
+    )
+    assert "Rows: 1" in summary
+    assert pd.read_csv(out_path)["datetime"].iloc[0] == "2026-12-07 13:05:00"
+
 

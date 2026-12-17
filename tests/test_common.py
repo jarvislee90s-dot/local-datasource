@@ -166,9 +166,34 @@ def test_fetch_tencent_minute_empty_after_filter_raises(monkeypatch):
     from local_datasource.providers import common
 
     fake = pd.DataFrame({
-        "day": ["2026-08-25 09:31:00"],
-        "open": [1.0], "close": [1.0],
+        "day": ["2026-08-25 09:31:00", "2026-08-27 09:31:00"],
+        "open": [1.0, 1.1], "close": [1.0, 1.1],
     })
     monkeypatch.setattr(common.ak, "stock_zh_a_hist_min_sina", lambda symbol, period, adjust: fake.copy())
     with pytest.raises(ValueError, match="No minute data"):
         fetch_tencent_minute("sh600519", freq="1", start_date="2026-08-26", end_date="2026-08-26")
+
+
+def test_guard_minute_depth_same_day_truncation_and_tail_gap():
+    """同日起点截断与尾部缺段抛 CoverageError；周末尾部与前后有数据时放行。"""
+    from local_datasource.providers.common import CoverageError
+
+    # 同日起点截断: 14:55 > 10:30
+    df_trunc = pd.DataFrame({"datetime": ["2026-12-07 14:55:00", "2026-12-09 15:00:00"]})
+    with pytest.raises(CoverageError, match="补数"):
+        guard_minute_depth(df_trunc, "2026-12-07", end_date="2026-12-09")
+
+    # 尾部缺段: 缺 12-08/12-09 工作日
+    df_tail = pd.DataFrame({"datetime": ["2026-12-07 09:35:00", "2026-12-07 15:00:00"]})
+    with pytest.raises(CoverageError, match="补数"):
+        guard_minute_depth(df_tail, "2026-12-07", end_date="2026-12-09")
+
+    # 周末尾部放行: 12-11(周五) ~ 12-13(周日)
+    df_wknd = pd.DataFrame({"datetime": ["2026-12-07 09:35:00", "2026-12-11 15:00:00"]})
+    guard_minute_depth(df_wknd, "2026-12-07", end_date="2026-12-13")
+
+    # 首日上午停牌且 8-9 日停牌/休市: 原始数据含 12-04 和 12-10
+    df_halt = pd.DataFrame({
+        "datetime": ["2026-12-04 15:00:00", "2026-12-07 13:05:00", "2026-12-10 09:35:00"]
+    })
+    guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09")

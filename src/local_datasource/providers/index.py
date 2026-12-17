@@ -114,7 +114,7 @@ def _query_index_min(
         if raw is not None and not raw.empty:
             raw = raw.rename(columns=_EM_MIN_COLS)
             if "datetime" in raw.columns:
-                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财")
+                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财", end_date=end_date)
         return map_direct(
             raw,
             "index_min",
@@ -125,7 +125,7 @@ def _query_index_min(
     def _fetch_tx_min():
         raw = fetch_tencent_http_min(code, freq=freq_str)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯")
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯", end_date=end_date)
         return map_direct(
             raw,
             "index_min",

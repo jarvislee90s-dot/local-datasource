@@ -101,9 +101,11 @@ def _yahoo_candidate(
     start_date: str,
     end_date: str,
     adjust: str,
-) -> SourceCandidate:
+) -> SourceCandidate | None:
+    if adjust not in ("qfq", "none"):
+        return None
     yahoo_sym = to_yahoo_symbol(symbol, market)
-    yahoo_note = "adj≈qfq" if adjust == "qfq" else ("unadjusted" if adjust == "hfq" else None)
+    yahoo_note = "adj≈qfq" if adjust == "qfq" else None
 
     def _fetch() -> pd.DataFrame:
         raw = fetch_yahoo_daily(
@@ -129,15 +131,16 @@ def _stooq_candidate(
     start_date: str,
     end_date: str,
     adjust: str,
-) -> SourceCandidate:
+) -> SourceCandidate | None:
+    if adjust != "qfq":
+        return None
     stooq_sym = to_stooq_symbol(symbol, market)
-    stooq_note = "unadjusted" if adjust == "hfq" else None
 
     def _fetch() -> pd.DataFrame:
         raw = fetch_stooq_daily(stooq_sym, start_date, end_date)
         return map_direct(raw, "stock_daily", start_date=start_date, end_date=end_date)
 
-    return SourceCandidate(vendor="stooq", region="overseas", fetcher=_fetch, note=stooq_note)
+    return SourceCandidate(vendor="stooq", region="overseas", fetcher=_fetch, note="adj≈qfq")
 
 
 def _query_stock_a_min(
@@ -166,7 +169,7 @@ def _query_stock_a_min(
         if raw is not None and not raw.empty:
             raw = raw.rename(columns=_EM_MIN_COLS)
             if "datetime" in raw.columns:
-                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财")
+                guard_minute_depth(raw, start_date, dt_col="datetime", source="东财", end_date=end_date)
         return map_transform(
             raw,
             "stock_min",
@@ -178,7 +181,7 @@ def _query_stock_a_min(
     def _fetch_tx_min() -> pd.DataFrame:
         raw = fetch_tencent_http_min(symbol, freq=freq_str)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯")
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="腾讯", end_date=end_date)
         return map_transform(
             raw,
             "stock_min",
@@ -190,7 +193,7 @@ def _query_stock_a_min(
     def _fetch_bs_min() -> pd.DataFrame:
         raw = fetch_baostock_min(bs_sym, freq=freq_str, start_date=start_date, end_date=end_date, adjust="none")
         if raw is not None and not raw.empty and "datetime" in raw.columns:
-            guard_minute_depth(raw, start_date, dt_col="datetime", source="Baostock")
+            guard_minute_depth(raw, start_date, dt_col="datetime", source="Baostock", end_date=end_date)
         return map_direct(
             raw,
             "stock_min",
@@ -236,9 +239,37 @@ def _query_stock_a_daily(
     digits = _a_digits(symbol)
     bs_sym = to_baostock_symbol(symbol)
     em_adjust = "" if adjust == "none" else adjust
-    sohu_note = "unadjusted" if adjust != "none" else None
 
-    return [
+    if adjust in ("qfq", "hfq"):
+        tencent_candidate = SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=lambda: map_transform(
+                fetch_tencent_http_daily(symbol, start_date=start_date, end_date=end_date, adjust=adjust),
+                "stock_daily",
+                transforms=[scale_volume_lots_to_shares],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        )
+    else:
+        tencent_candidate = SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.stock_zh_a_hist_tx(
+                    symbol=symbol,
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                    adjust="",
+                ),
+                "stock_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        )
+
+    candidates: list[SourceCandidate | None] = [
         SourceCandidate(
             vendor="sina",
             region="cn",
@@ -267,32 +298,21 @@ def _query_stock_a_daily(
                 end_date=end_date,
             ),
         ),
-        SourceCandidate(
-            vendor="tencent",
-            region="cn",
-            fetcher=lambda: map_direct(
-                ak.stock_zh_a_hist_tx(
-                    symbol=symbol,
-                    start_date=start_fmt,
-                    end_date=end_fmt,
-                    adjust=em_adjust,
+        tencent_candidate,
+        (
+            SourceCandidate(
+                vendor="sohu",
+                region="cn",
+                fetcher=lambda: map_transform(
+                    fetch_sohu_http_daily(f"cn_{digits}", start_date, end_date),
+                    "stock_daily",
+                    transforms=[scale_volume_lots_to_shares],
+                    start_date=start_date,
+                    end_date=end_date,
                 ),
-                "stock_daily",
-                start_date=start_date,
-                end_date=end_date,
-            ),
-        ),
-        SourceCandidate(
-            vendor="sohu",
-            region="cn",
-            fetcher=lambda: map_transform(
-                fetch_sohu_http_daily(f"cn_{digits}", start_date, end_date),
-                "stock_daily",
-                transforms=[scale_volume_lots_to_shares],
-                start_date=start_date,
-                end_date=end_date,
-            ),
-            note=sohu_note,
+            )
+            if adjust == "none"
+            else None
         ),
         _yahoo_candidate(symbol, "a", start_date, end_date, adjust),
         _stooq_candidate(symbol, "a", start_date, end_date, adjust),
@@ -307,6 +327,7 @@ def _query_stock_a_daily(
             ),
         ),
     ]
+    return [c for c in candidates if c is not None]
 
 
 def _query_stock_hk_daily(
@@ -320,12 +341,12 @@ def _query_stock_hk_daily(
     symbol = _normalize_hk_code(ticker)
     em_adjust = "" if adjust == "none" else adjust
 
-    return [
+    candidates: list[SourceCandidate | None] = [
         SourceCandidate(
             vendor="sina",
             region="cn",
             fetcher=lambda: map_direct(
-                ak.stock_hk_hist_sina(symbol=symbol),
+                ak.stock_hk_hist_sina(symbol=symbol, adjust=em_adjust),
                 "stock_daily",
                 start_date=start_date,
                 end_date=end_date,
@@ -362,6 +383,7 @@ def _query_stock_hk_daily(
         _yahoo_candidate(symbol, "hk", start_date, end_date, adjust),
         _stooq_candidate(symbol, "hk", start_date, end_date, adjust),
     ]
+    return [c for c in candidates if c is not None]
 
 
 def _query_stock_us_daily(
@@ -373,17 +395,22 @@ def _query_stock_us_daily(
     adjust: str,
 ) -> list[SourceCandidate]:
     symbol = _normalize_us_code(ticker)
+    em_adjust = "" if adjust == "none" else adjust
 
-    return [
-        SourceCandidate(
-            vendor="sina",
-            region="cn",
-            fetcher=lambda: map_direct(
-                ak.stock_us_hist_sina(symbol=symbol),
-                "stock_daily",
-                start_date=start_date,
-                end_date=end_date,
-            ),
+    candidates: list[SourceCandidate | None] = [
+        (
+            SourceCandidate(
+                vendor="sina",
+                region="cn",
+                fetcher=lambda: map_direct(
+                    ak.stock_us_hist_sina(symbol=symbol, adjust=em_adjust),
+                    "stock_daily",
+                    start_date=start_date,
+                    end_date=end_date,
+                ),
+            )
+            if adjust in ("none", "qfq")
+            else None
         ),
         SourceCandidate(
             vendor="eastmoney",
@@ -415,6 +442,7 @@ def _query_stock_us_daily(
         _yahoo_candidate(symbol, "us", start_date, end_date, adjust),
         _stooq_candidate(symbol, "us", start_date, end_date, adjust),
     ]
+    return [c for c in candidates if c is not None]
 
 
 def query_stock(

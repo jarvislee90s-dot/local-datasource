@@ -87,30 +87,67 @@ def require_minute_range(start_date: str | None, end_date: str | None) -> None:
         raise ValueError("period=min 需提供 start_date 与 end_date(分钟深度有限,用于覆盖校验)")
 
 
-def guard_minute_depth(df: pd.DataFrame, start_date: str, dt_col: str = "datetime", source: str = "腾讯") -> None:
-    """分钟深度守卫:请求起点早于数据实际最早时间戳时报错。
+def guard_minute_depth(
+    df: pd.DataFrame,
+    start_date: str,
+    dt_col: str = "datetime",
+    source: str = "腾讯",
+    end_date: str | None = None,
+) -> None:
+    """分钟深度守卫:校验原始分钟数据是否完整覆盖请求区间(前导缺日/同日起点截断/尾部缺段)。
 
-    若 [start_date, earliest) 区间内全部为周末(周六/周日),则不算缺段直接放行;
-    空表不在此报错,由上层统一抛 No data。
+    - 前导缺日:[start_date, earliest_day) 含工作日(周一至周五)时报错;纯周末放行。
+    - 同日起点截断:earliest_day == start_date 且最早时间戳晚于 10:30:00 时报错
+      (若首日盘中停牌复牌,原始数据含前日记录 earliest_day < start_date,不会误报)。
+    - 尾部缺段:若传 end_date,取 effective_end = min(end_date, today);
+      latest_day < effective_end 且 (latest_day, effective_end] 含工作日时报错
+      (若后续还有交易日记录 latest_day > effective_end 或仅有周末,不误报)。
+    - 空表不在此报错,由上层统一抛 No data。
     """
     if df.empty:
         return
     times = pd.to_datetime(df[dt_col])
-    min_ts = times.min()
-    if pd.isna(min_ts):
+    earliest_ts = times.min()
+    latest_ts = times.max()
+    if pd.isna(earliest_ts) or pd.isna(latest_ts):
         return
-    earliest = min_ts.strftime("%Y-%m-%d")
-    latest = times.max().strftime("%Y-%m-%d")
-    if start_date < earliest:
+    earliest_day = earliest_ts.strftime("%Y-%m-%d")
+    latest_day = latest_ts.strftime("%Y-%m-%d")
+
+    # 检查 1: 前导缺日
+    if start_date < earliest_day:
         start_dt = pd.Timestamp(start_date[:10])
-        earliest_dt = pd.Timestamp(earliest)
+        earliest_dt = pd.Timestamp(earliest_day)
         gap_days = pd.date_range(start_dt, earliest_dt - pd.Timedelta(days=1), freq="D")
-        if all(d.weekday() >= 5 for d in gap_days):
-            return
+        if any(d.weekday() < 5 for d in gap_days):
+            raise CoverageError(
+                f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
+                f"更早区间请从 Wind/终端导出 Excel 提供补数"
+            )
+
+    # 检查 2: 同日起点截断
+    if earliest_day == start_date[:10] and earliest_ts.strftime("%H:%M:%S") > "10:30:00":
         raise CoverageError(
-            f"分钟数据仅覆盖 {earliest} 至 {latest}(源: {source}),"
-            f"更早区间请从 Wind/终端导出 Excel 提供补数"
+            f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
+            f"起点 {earliest_ts.strftime('%Y-%m-%d %H:%M:%S')} 晚于开盘早盘(疑似被截断),"
+            f"请从 Wind/终端导出 Excel 提供补数"
         )
+
+    # 检查 3: 尾部缺段
+    if end_date:
+        today = datetime.now().strftime("%Y-%m-%d")
+        effective_end = min(end_date[:10], today)
+        if latest_day < effective_end:
+            tail_days = pd.date_range(
+                pd.Timestamp(latest_day) + pd.Timedelta(days=1),
+                pd.Timestamp(effective_end),
+                freq="D",
+            )
+            if any(d.weekday() < 5 for d in tail_days):
+                raise CoverageError(
+                    f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}),"
+                    f"尾部缺失至 {effective_end},请从 Wind/终端导出 Excel 提供补数"
+                )
 
 
 def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
@@ -129,7 +166,7 @@ def fetch_tencent_minute(symbol: str, freq: str, start_date: str, end_date: str)
     """
     df = ak.stock_zh_a_hist_min_sina(symbol=symbol, period=freq, adjust="")
     df = df.rename(columns={"day": "datetime"})
-    guard_minute_depth(df, start_date, source="新浪")
+    guard_minute_depth(df, start_date, source="新浪", end_date=end_date)
     df = filter_by_datetime(df, start_date, end_date)
     if df.empty:
         raise ValueError(f"No minute data for {symbol} between {start_date} and {end_date}")
