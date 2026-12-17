@@ -443,3 +443,68 @@ def test_query_yfinance_foreign_ticker_falls_back_to_stooq(monkeypatch, tmp_path
     assert os.path.exists(path)
     assert "Source: stooq (fallback)" in summary
 
+
+# ---------- P2 回归测试 ----------
+
+def test_yahoo_minute_old_explicit_dates_zero_upstream_calls(monkeypatch, tmp_path):
+    """显式传入过旧分钟起止日期时，应在调用 yf.download 前直接抛 CoverageError（0 次上游调用）。"""
+    monkeypatch.setattr(yh.yf, "download", _must_not_call)
+    with pytest.raises(CoverageError) as exc_info:
+        query_yfinance(
+            "AAPL",
+            file_path=str(tmp_path / "old_explicit.csv"),
+            interval="5m",
+            start_date=_today(-90),
+            end_date=_today(),
+        )
+    msg = str(exc_info.value)
+    assert "Yahoo Finance" in msg
+    assert "免费深度" in msg
+    assert "补数" in msg
+
+
+def test_yahoo_minute_1h_1y_period_blocked_by_span_guard_zero_calls(monkeypatch, tmp_path):
+    """1h + period='1y' 未传日期时，应被高频前置护栏拦截且 0 次上游调用。"""
+    monkeypatch.setattr(yh.yf, "download", _must_not_call)
+    with pytest.raises(ValueError, match="高频前置护栏"):
+        query_yfinance(
+            "AAPL",
+            file_path=str(tmp_path / "h1_1y.csv"),
+            interval="1h",
+            period="1y",
+        )
+
+
+def test_eastmoney_us_sends_market_prefixed_secid(monkeypatch, tmp_path):
+    """东财美股备源应传带市场前缀的 secid（如 105.AAPL / 106.IBM），而非裸 AAPL。"""
+    get_router().reset()
+    called_symbols = []
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("upstream down")
+
+    def fake_em_us(symbol, period, start_date, end_date, adjust):
+        called_symbols.append(symbol)
+        if symbol == "106.IBM":
+            return pd.DataFrame({
+                "日期": [_today(-1), _today()],
+                "开盘": [200.0, 201.0],
+                "最高": [202.0, 203.0],
+                "最低": [199.0, 200.0],
+                "收盘": [201.0, 202.0],
+                "成交量": [1000, 1100],
+                "换手率": [0.5, 0.6],
+            })
+        return pd.DataFrame()
+
+    monkeypatch.setattr(yh, "_query_akshare", _fail)
+    monkeypatch.setattr(yh.ak, "stock_us_hist_em", fake_em_us, raising=False)
+
+    path, summary = query_yfinance("IBM", file_path=str(tmp_path / "em_us.csv"), use_yfinance=False)
+    assert called_symbols == ["105.IBM", "106.IBM"]
+    assert all("." in s for s in called_symbols)
+    assert "Source: eastmoney (fallback)" in summary
+    df = pd.read_csv(path)
+    assert df["turnover"].iloc[0] == pytest.approx(0.005)
+
+

@@ -188,30 +188,37 @@ def test_query_futures_daily_single_contract_one_sided_start(monkeypatch, tmp_pa
     assert "Rows: 2" in summary
 
 
-def test_query_futures_daily_falls_back_to_eastmoney(monkeypatch, tmp_path):
-    """新浪日线失败时回退到东财 futures_hist_em，并保持 8 列契约。"""
+def test_query_futures_daily_uses_sina_only_and_enforces_8_col_contract(monkeypatch, tmp_path):
+    """单合约期货日线仅走新浪（不回退缺失结算价的东财），且严格守卫 8 列契约。"""
     from local_datasource.providers import futures
     get_router().reset()
 
-    def fail_sina(symbol):
-        raise ConnectionError("429")
+    em_called = False
 
-    def fake_em(symbol, period, start_date, end_date):
-        return pd.DataFrame({
-            "时间": ["2026-04-20", "2026-04-21", "2026-04-22"],
-            "开盘": [3900.0, 3910.0, 3920.0],
-            "最高": [3950.0, 3960.0, 3970.0],
-            "最低": [3880.0, 3890.0, 3900.0],
-            "收盘": [3920.0, 3930.0, 3940.0],
-            "成交量": [1000, 1100, 1200],
-            "持仓量": [5000, 5100, 5200],
-            "结算价": [3920.0, 3930.0, 3940.0],
-        })
+    def should_not_call_em(*args, **kwargs):
+        nonlocal em_called
+        em_called = True
+        return pd.DataFrame()
 
-    monkeypatch.setattr(futures.ak, "futures_zh_daily_sina", fail_sina)
-    monkeypatch.setattr(futures.ak, "futures_hist_em", fake_em)
+    monkeypatch.setattr(futures.ak, "futures_hist_em", should_not_call_em, raising=False)
 
-    file_path = str(tmp_path / "em.csv")
+    # 1) 新浪缺少 settle 列时，守卫拦截并直接失败，不切到东财
+    bad_df = _fake_daily().drop(columns=["settle"])
+    monkeypatch.setattr(futures.ak, "futures_zh_daily_sina", lambda symbol: bad_df)
+    with pytest.raises(ValueError, match="所有数据源均失败"):
+        query_futures(
+            symbol="IM2612",
+            file_path=str(tmp_path / "bad.csv"),
+            period="daily",
+            start_date="2026-04-21",
+            end_date="2026-04-22",
+        )
+    assert em_called is False
+
+    # 2) 新浪正常返回 8 列时，Source 为 sina 且列顺序严格匹配 8 列契约
+    get_router().reset()
+    monkeypatch.setattr(futures.ak, "futures_zh_daily_sina", lambda symbol: _fake_daily())
+    file_path = str(tmp_path / "ok.csv")
     _, summary = query_futures(
         symbol="IM2612",
         file_path=file_path,
@@ -219,8 +226,7 @@ def test_query_futures_daily_falls_back_to_eastmoney(monkeypatch, tmp_path):
         start_date="2026-04-21",
         end_date="2026-04-22",
     )
-    assert "Source: eastmoney (fallback)" in summary
-    assert "Rows: 2" in summary
+    assert "Source: sina" in summary
     df = pd.read_csv(file_path, encoding="utf-8-sig")
     assert list(df.columns)[:8] == ["date", "open", "high", "low", "close", "volume", "hold", "settle"]
 

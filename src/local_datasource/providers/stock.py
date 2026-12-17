@@ -34,6 +34,7 @@ from local_datasource.providers.schema import (
 from local_datasource.providers.sources import (
     fetch_baostock_daily,
     fetch_baostock_min,
+    fetch_eastmoney_us_daily,
     fetch_sohu_http_daily,
     fetch_stooq_daily,
     fetch_tencent_http_daily,
@@ -372,7 +373,6 @@ def _query_stock_us_daily(
     adjust: str,
 ) -> list[SourceCandidate]:
     symbol = _normalize_us_code(ticker)
-    em_adjust = "" if adjust == "none" else adjust
 
     return [
         SourceCandidate(
@@ -389,12 +389,11 @@ def _query_stock_us_daily(
             vendor="eastmoney",
             region="cn",
             fetcher=lambda: map_transform(
-                ak.stock_us_hist_em(
-                    symbol=symbol,
-                    period="daily",
-                    start_date=start_fmt,
-                    end_date=end_fmt,
-                    adjust=em_adjust,
+                fetch_eastmoney_us_daily(
+                    symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    adjust=adjust,
                 ),
                 "stock_daily",
                 rename=_EM_CN_COLS,

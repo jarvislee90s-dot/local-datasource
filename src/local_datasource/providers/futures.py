@@ -40,12 +40,6 @@ _MAIN_DAILY_COLUMNS = {
     "收盘价": "close", "成交量": "volume", "持仓量": "hold", "动态结算价": "settle",
 }
 
-# 东财期货日线中文列 → 与单合约一致的 8 列契约
-_EM_DAILY_COLUMNS = {
-    "时间": "date", "开盘": "open", "最高": "high", "最低": "low",
-    "收盘": "close", "成交量": "volume", "持仓量": "hold", "结算价": "settle",
-}
-
 # 品种前缀 → 交易所(kind=contracts 路由)。未收录品种报错提示补充映射。
 _VARIETY_EXCHANGE: dict[str, list[str]] = {
     "CFFEX": ["IF", "IH", "IC", "IM", "TS", "TF", "T", "TL", "IO", "HO", "MO"],
@@ -95,7 +89,7 @@ def _exchange_of_variety(variety: str) -> str:
 
 def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
     """日线:``IM0`` 走主连接口(全历史,自品种上市日或 2005-01-04 取较早),
-    其余走单合约多源路由(新浪主源 -> 东财回退);两条路径输出同一组 8 列 date..settle(列名归一契约)。"""
+    其余走新浪单合约接口;两条路径输出同一组 8 列 date..settle(列名归一契约)。"""
     if re.fullmatch(r"[A-Z]{1,2}0", code):
         df = ak.futures_main_sina(
             symbol=code,
@@ -108,8 +102,6 @@ def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -
         df = df.rename(columns=_MAIN_DAILY_COLUMNS)[list(_MAIN_DAILY_COLUMNS.values())]
         return filter_by_date(df, start_date, end_date, date_col="date"), "sina"
 
-    start_fmt = to_compact_date(start_date) if start_date else "19700101"
-    end_fmt = to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d")
     candidates = [
         SourceCandidate(
             vendor="sina",
@@ -117,22 +109,6 @@ def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -
             fetcher=lambda: map_direct(
                 ak.futures_zh_daily_sina(symbol=code),
                 "futures_daily",
-                start_date=start_date,
-                end_date=end_date,
-            ),
-        ),
-        SourceCandidate(
-            vendor="eastmoney",
-            region="cn",
-            fetcher=lambda: map_direct(
-                ak.futures_hist_em(
-                    symbol=code,
-                    period="daily",
-                    start_date=start_fmt,
-                    end_date=end_fmt,
-                ),
-                "futures_daily",
-                rename=_EM_DAILY_COLUMNS,
                 start_date=start_date,
                 end_date=end_date,
             ),

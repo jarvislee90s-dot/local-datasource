@@ -296,3 +296,41 @@ def fetch_baostock_min(
         return _to_numeric(df, ["open", "high", "low", "close", "volume", "amount"])
     finally:
         bs.logout()
+
+
+def fetch_eastmoney_us_daily(
+    ticker: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    adjust: str = "qfq",
+) -> pd.DataFrame:
+    """从东财美股日线接口拉取数据，自动补全市场前缀 (105 纳斯达克 / 106 纽交所 / 107 美交所)。"""
+    import akshare as ak
+
+    sym = str(ticker or "").strip()
+    start_fmt = start_date.replace("-", "") if start_date else "19700101"
+    end_fmt = end_date.replace("-", "") if end_date else "20991231"
+    em_adjust = "" if adjust == "none" else adjust
+
+    if "." in sym:
+        df = ak.stock_us_hist_em(
+            symbol=sym,
+            period="daily",
+            start_date=start_fmt,
+            end_date=end_fmt,
+            adjust=em_adjust,
+        )
+        return df if df is not None else pd.DataFrame()
+
+    upper = sym.upper()
+    for mkt in ("105", "106", "107"):
+        df = ak.stock_us_hist_em(
+            symbol=f"{mkt}.{upper}",
+            period="daily",
+            start_date=start_fmt,
+            end_date=end_fmt,
+            adjust=em_adjust,
+        )
+        if df is not None and not df.empty:
+            return df
+    return pd.DataFrame()

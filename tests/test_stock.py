@@ -490,3 +490,44 @@ def test_query_stock_a_min_weekend_start_does_not_false_coverage_error(monkeypat
     )
     assert "Rows: 1" in summary
     assert out_path.exists()
+
+
+def test_query_stock_us_eastmoney_sends_market_prefixed_secid(monkeypatch, tmp_path):
+    """美股日线切到东财时，传入带市场前缀的 secid（如 105.AAPL）而非裸 AAPL。"""
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    called_symbols = []
+
+    monkeypatch.setattr(
+        stock.ak,
+        "stock_us_hist_sina",
+        lambda **kwargs: (_ for _ in ()).throw(ConnectionError("429")),
+    )
+
+    def fake_em_us(symbol, period, start_date, end_date, adjust):
+        called_symbols.append(symbol)
+        if symbol == "105.AAPL":
+            return pd.DataFrame({
+                "日期": ["2026-01-05"],
+                "开盘": [220.0],
+                "最高": [225.0],
+                "最低": [219.0],
+                "收盘": [224.0],
+                "成交量": [5000000],
+                "换手率": [0.42],
+            })
+        return pd.DataFrame()
+
+    monkeypatch.setattr(stock.ak, "stock_us_hist_em", fake_em_us, raising=False)
+
+    out_path = tmp_path / "us_em.csv"
+    file_path, summary = query_stock(
+        "AAPL", market="us", start_date="2026-01-05", end_date="2026-01-05", file_path=str(out_path),
+    )
+    assert called_symbols == ["105.AAPL"]
+    assert "Source: eastmoney (fallback)" in summary
+    df = pd.read_csv(file_path)
+    assert df["turnover"].iloc[0] == pytest.approx(0.0042)
+

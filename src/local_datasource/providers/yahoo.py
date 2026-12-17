@@ -16,8 +16,18 @@ import yfinance as yf
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import CoverageError, guard_minute_depth
 from local_datasource.providers.router import SourceCandidate, get_router
-from local_datasource.providers.schema import guard_preflight_minute_span, map_direct, to_stooq_symbol
-from local_datasource.providers.sources import fetch_stooq_daily, fetch_tencent_http_daily
+from local_datasource.providers.schema import (
+    guard_preflight_minute_span,
+    map_direct,
+    map_transform,
+    scale_turnover_pct_to_ratio,
+    to_stooq_symbol,
+)
+from local_datasource.providers.sources import (
+    fetch_eastmoney_us_daily,
+    fetch_stooq_daily,
+    fetch_tencent_http_daily,
+)
 
 
 Period = Literal["1d", "5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "max"]
@@ -77,19 +87,17 @@ def _query_akshare(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
 
 def _query_eastmoney_us(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
     """通过 akshare 东财美股日线接口获取数据并映射为规范 schema。"""
-    start_fmt = start_date.replace("-", "")
-    end_fmt = end_date.replace("-", "")
-    df = ak.stock_us_hist_em(
-        symbol=ticker.upper(),
-        period="daily",
-        start_date=start_fmt,
-        end_date=end_fmt,
+    df = fetch_eastmoney_us_daily(
+        ticker,
+        start_date=start_date,
+        end_date=end_date,
         adjust="qfq",
     )
-    return map_direct(
+    return map_transform(
         df,
         "stock_daily",
         rename=_EM_CN_COLS,
+        transforms=[scale_turnover_pct_to_ratio],
         start_date=start_date,
         end_date=end_date,
     )
@@ -244,25 +252,25 @@ def query_yfinance(
     if start_date and end_date and start_date > end_date:
         raise ValueError("start_date 不能晚于 end_date")
 
-    if interval != "1d" and not start_date:
-        # 分钟线未显式给日期时 period 决定默认区间：超出免费深度直接报错，不去撞空表
+    if interval != "1d":
+        if start_date and end_date:
+            eff_start, eff_end = start_date, end_date
+        else:
+            eff_start, eff_end = _period_to_dates(period)
+
         window = _MINUTE_WINDOW_DAYS[interval]
-        period_days = _PERIOD_DAYS.get(period, 365)
-        if period_days > window:
+        window_start = (datetime.now() - timedelta(days=window)).strftime("%Y-%m-%d")
+        period_days = _PERIOD_DAYS.get(period, 365) if not start_date else 0
+        if eff_start < window_start or (not start_date and period_days > window):
             raise CoverageError(
-                f"{interval} 分钟数据 Yahoo Finance 免费深度仅约 {window} 天，"
-                f"period={period}（约 {period_days} 天）超出该窗口；"
-                f"请提供成对的 start_date/end_date 收窄区间、改用日线，"
-                f"或从 Wind/终端导出 Excel 提供补数"
+                f"{interval} 分钟数据 Yahoo Finance 免费深度仅约 {window} 天"
+                f"（{window_start} 至今天），请求起点 {eff_start} 更早；"
+                f"请收窄起止日期、改用日线，或从 Wind/终端导出 Excel 提供补数"
             )
 
-    if interval != "1d" or prepost:
-        if interval != "1d" and start_date and end_date:
-            window = _MINUTE_WINDOW_DAYS[interval]
-            window_start = (datetime.now() - timedelta(days=window)).strftime("%Y-%m-%d")
-            if start_date >= window_start:
-                guard_preflight_minute_span(interval, start_date, end_date)
+        guard_preflight_minute_span(interval, eff_start, eff_end)
 
+    if interval != "1d" or prepost:
         df = _query_yfinance(ticker, period, start_date, end_date, interval, prepost)
         if df.empty:
             _raise_empty_yfinance(ticker, start_date, interval)
