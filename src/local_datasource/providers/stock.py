@@ -106,11 +106,11 @@ def _a_digits(symbol: str) -> str:
 
 @dataclass(frozen=True)
 class SecurityTradingEvidence:
-    """A 股个券可信交易状态证据（上市日 + 停复牌区间）。"""
+    """A 股个券可信交易状态证据（上市日 + 停复牌区间 + 按日核实交易日集合）。"""
 
     listing_date: str | None = None
     suspended_days: frozenset[str] = frozenset()
-    status_verified: bool = False
+    verified_trading_days: frozenset[str] = frozenset()
     source: str | None = None
 
 
@@ -181,16 +181,18 @@ def resolve_security_trading_evidence(
     *,
     listing_date: str | None = None,
     suspended_days: set[str] | frozenset[str] | None = None,
+    verified_trading_days: set[str] | frozenset[str] | None = None,
 ) -> SecurityTradingEvidence:
-    """按请求解析个券可信交易日证据（上市日 + 停复牌区间），绝不从行情反推。"""
+    """按请求解析个券可信交易日证据（上市日 + 停复牌区间 + 按日核实交易日），绝不从行情反推或整股打总勾。"""
     explicit_listing = listing_date.strip()[:10] if isinstance(listing_date, str) and listing_date.strip() else None
     explicit_susp = {str(d).strip()[:10] for d in (suspended_days or ()) if str(d).strip()}
+    explicit_verified = {str(d).strip()[:10] for d in (verified_trading_days or ()) if str(d).strip()}
 
     if market != "a":
         return SecurityTradingEvidence(
             listing_date=explicit_listing,
             suspended_days=frozenset(explicit_susp),
-            status_verified=bool(explicit_listing or explicit_susp),
+            verified_trading_days=frozenset(explicit_verified - explicit_susp),
             source=None,
         )
 
@@ -200,6 +202,7 @@ def resolve_security_trading_evidence(
 
     reg_listing: str | None = None
     reg_susp: set[str] = set()
+    reg_verified: set[str] = set()
     reg_source: str | None = None
     if isinstance(entry, dict):
         raw_listing = entry.get("listing_date")
@@ -216,14 +219,26 @@ def resolve_security_trading_evidence(
             if s_start and s_end and s_start <= s_end:
                 for d in pd.date_range(s_start, s_end, freq="D"):
                     reg_susp.add(d.strftime("%Y-%m-%d"))
+        for raw_d in entry.get("verified_trading_days") or ():
+            d_str = str(raw_d).strip()[:10]
+            if d_str:
+                reg_verified.add(d_str)
+        for item in entry.get("verified_trading_ranges") or ():
+            if not isinstance(item, dict):
+                continue
+            r_start = str(item.get("start") or "").strip()[:10]
+            r_end = str(item.get("end") or "").strip()[:10]
+            if r_start and r_end and r_start <= r_end:
+                for d in pd.date_range(r_start, r_end, freq="D"):
+                    reg_verified.add(d.strftime("%Y-%m-%d"))
 
     eff_listing = explicit_listing or reg_listing
     eff_susp = frozenset(reg_susp | explicit_susp)
-    status_verified = (entry is not None) or bool(explicit_listing) or bool(explicit_susp)
+    eff_verified = frozenset((reg_verified | explicit_verified) - eff_susp)
     return SecurityTradingEvidence(
         listing_date=eff_listing,
         suspended_days=eff_susp,
-        status_verified=status_verified,
+        verified_trading_days=eff_verified,
         source=reg_source,
     )
 
@@ -389,7 +404,7 @@ def _query_stock_a_daily(
     adjust: str,
     listing_date: str | None = None,
     suspended_days: set[str] | frozenset[str] | None = None,
-    status_verified: bool = False,
+    verified_trading_days: set[str] | frozenset[str] | None = None,
     expected_plan: CnDailyExpectedPlan | None = None,
 ) -> list[SourceCandidate]:
     symbol = _normalize_a_code(ticker)
@@ -408,7 +423,7 @@ def _query_stock_a_daily(
                 adjust=adjust,
                 listing_date=listing_date,
                 suspended_days=suspended_days,
-                status_verified=status_verified,
+                verified_trading_days=verified_trading_days,
                 expected_plan=expected_plan,
             ),
             "stock_daily",
@@ -493,7 +508,7 @@ def _query_stock_a_daily(
                 source=vendor,
                 listing_date=listing_date,
                 suspended_days=suspended_days,
-                status_verified=status_verified,
+                verified_trading_days=verified_trading_days,
                 expected_plan=expected_plan,
             )
 
@@ -685,7 +700,7 @@ def query_stock(
             end_date,
             listing_date=evidence.listing_date,
             suspended_days=evidence.suspended_days,
-            status_verified=evidence.status_verified,
+            verified_trading_days=evidence.verified_trading_days,
         )
         candidates = _query_stock_a_daily(
             ticker,
@@ -696,7 +711,7 @@ def query_stock(
             adjust,
             listing_date=evidence.listing_date,
             suspended_days=evidence.suspended_days,
-            status_verified=evidence.status_verified,
+            verified_trading_days=evidence.verified_trading_days,
             expected_plan=expected_plan,
         )
     elif market == "hk":

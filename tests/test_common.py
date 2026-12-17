@@ -635,7 +635,7 @@ def test_build_cn_daily_expected_plan_strips_pre_ipo_and_distinguishes_verified(
         "2026-11-09",
         "2026-11-12",
         listing_date="2026-11-10",
-        status_verified=True,
+        verified_trading_days={"2026-11-10", "2026-11-11", "2026-11-12"},
         now_fn=after_close_now,
     )
     assert isinstance(plan, CnDailyExpectedPlan)
@@ -643,7 +643,7 @@ def test_build_cn_daily_expected_plan_strips_pre_ipo_and_distinguishes_verified(
     assert plan.closed_end == "2026-11-12"
     assert plan.expected_days == ("2026-11-10", "2026-11-11", "2026-11-12")
     assert plan.listing_date == "2026-11-10"
-    assert plan.status_verified is True
+    assert plan.verified_trading_days == frozenset({"2026-11-10", "2026-11-11", "2026-11-12"})
 
     # 混入上市前脏行 2026-11-09 时，必须被彻底裁掉
     dirty_df = pd.DataFrame({
@@ -671,10 +671,9 @@ def test_build_cn_daily_expected_plan_strips_pre_ipo_and_distinguishes_verified(
     unverified_plan = build_cn_daily_expected_plan(
         "2026-11-10",
         "2026-11-12",
-        status_verified=False,
         now_fn=after_close_now,
     )
-    with pytest.raises(CoverageError, match="未核实个券"):
+    with pytest.raises(CoverageError, match="个券交易状态未核实"):
         guard_cn_daily_coverage(gap_df, "2026-11-10", "2026-11-12", source="sina", expected_plan=unverified_plan)
 
 
@@ -697,7 +696,7 @@ def test_guard_cn_daily_coverage_strips_full_day_halts_without_deleting_unverifi
         "2026-08-21",
         "2026-08-28",
         suspended_days={"2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27"},
-        status_verified=True,
+        verified_trading_days={"2026-08-21", "2026-08-28"},
         now_fn=after_close_now,
     )
     assert plan.excluded_full_day_halts == frozenset({"2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27"})
@@ -723,7 +722,7 @@ def test_guard_cn_daily_coverage_strips_full_day_halts_without_deleting_unverifi
         "2026-08-21",
         "2026-08-28",
         suspended_days={"2026-08-24", "2026-08-25", "2026-08-26", "2026-08-27"},
-        status_verified=True,
+        verified_trading_days={"2026-08-21"},
         now_fn=intraday_now,
     )
     assert "2026-08-28" not in intraday_plan.expected_days
@@ -737,7 +736,6 @@ def test_guard_cn_daily_coverage_strips_full_day_halts_without_deleting_unverifi
         "2024-05-06",
         "2024-05-08",
         suspended_days={"2024-05-07"},
-        status_verified=True,
         now_fn=after_close_now,
     )
     assert plan_2024.expected_days == ()
@@ -766,3 +764,58 @@ def test_guard_cn_daily_coverage_strips_full_day_halts_without_deleting_unverifi
         guard_cn_daily_coverage(
             only_halt_2024, "2024-05-06", "2024-05-08", source="sina", expected_plan=plan_2024,
         )
+
+
+def test_guard_cn_daily_coverage_verifies_per_date_not_whole_ticker():
+    """verified_trading_days 按日期精确判断：仅当缺失日全部在 verified_trading_days 内时才报'已确认应有交易'。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import (
+        CoverageError,
+        build_cn_daily_expected_plan,
+        guard_cn_daily_coverage,
+    )
+
+    cn_tz = timezone(timedelta(hours=8))
+    after_close_now = lambda: real_datetime(2026, 4, 30, 15, 10, 0, tzinfo=cn_tz)
+
+    # 仅 04-28 与 04-30 有独立交易日证据，04-29 未被覆盖
+    plan_partial = build_cn_daily_expected_plan(
+        "2026-04-28",
+        "2026-04-30",
+        listing_date="1992-03-27",
+        verified_trading_days={"2026-04-28", "2026-04-30"},
+        now_fn=after_close_now,
+    )
+    df_missing_29 = pd.DataFrame({
+        "date": ["2026-04-28", "2026-04-30"],
+        "open": [4.1, 4.2],
+        "high": [4.2, 4.3],
+        "low": [4.0, 4.1],
+        "close": [4.15, 4.25],
+        "volume": [1000.0, 1200.0],
+    })
+    with pytest.raises(CoverageError, match="个券交易状态未核实"):
+        guard_cn_daily_coverage(
+            df_missing_29, "2026-04-28", "2026-04-30", source="sina", expected_plan=plan_partial,
+        )
+
+    # 若缺失日 04-29 在 verified_trading_days 内，才报"已确认应有交易但缺失"
+    plan_confirmed = build_cn_daily_expected_plan(
+        "2026-04-28",
+        "2026-04-30",
+        listing_date="1992-03-27",
+        verified_trading_days={"2026-04-28", "2026-04-29", "2026-04-30"},
+        now_fn=after_close_now,
+    )
+    with pytest.raises(CoverageError, match="已确认应有交易但缺失"):
+        guard_cn_daily_coverage(
+            df_missing_29, "2026-04-28", "2026-04-30", source="sina", expected_plan=plan_confirmed,
+        )
+
+    # 多个缺失日（缺 04-29 与 04-30）时，只要有一个缺失日未被覆盖，仍报"个券交易状态未核实"
+    df_only_28 = df_missing_29.iloc[[0]].copy()
+    with pytest.raises(CoverageError, match="个券交易状态未核实"):
+        guard_cn_daily_coverage(
+            df_only_28, "2026-04-28", "2026-04-30", source="sina", expected_plan=plan_partial,
+        )
+

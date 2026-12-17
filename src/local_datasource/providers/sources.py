@@ -110,7 +110,7 @@ def fetch_tencent_http_daily(
     adjust: str = "qfq",
     listing_date: str | None = None,
     suspended_days: set[str] | frozenset[str] | None = None,
-    status_verified: bool = False,
+    verified_trading_days: set[str] | frozenset[str] | None = None,
     expected_plan: CnDailyExpectedPlan | None = None,
 ) -> pd.DataFrame:
     """从腾讯财经 HTTP 接口拉取日线数据。"""
@@ -190,7 +190,7 @@ def fetch_tencent_http_daily(
             source="tencent",
             listing_date=listing_date,
             suspended_days=suspended_days,
-            status_verified=status_verified,
+            verified_trading_days=verified_trading_days,
             expected_plan=expected_plan,
         )
     return df

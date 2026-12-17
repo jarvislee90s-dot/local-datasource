@@ -2237,7 +2237,7 @@ def test_p1_mcp_no_evidence_control_rejects_unverified_and_no_csv(monkeypatch, t
         ticker="688827", market="a", start_date="2026-11-09", end_date="2026-11-12",
         file_path=str(out_688827), adjust="qfq",
     )
-    assert "未核实个券" in err_688827
+    assert "个券交易状态未核实" in err_688827
     assert not out_688827.exists()
 
     # 000016 无证据时缺 08-24~08-27
@@ -2256,7 +2256,7 @@ def test_p1_mcp_no_evidence_control_rejects_unverified_and_no_csv(monkeypatch, t
         ticker="000016", market="a", start_date="2026-08-21", end_date="2026-08-28",
         file_path=str(out_000016), adjust="qfq",
     )
-    assert "未核实个券" in err_000016
+    assert "个券交易状态未核实" in err_000016
     assert not out_000016.exists()
 
 
@@ -2266,7 +2266,21 @@ def test_p1_mcp_600519_verified_confirmed_gap_switches_and_both_fail(monkeypatch
     from local_datasource.providers import sources, stock
     from local_datasource.providers.router import get_router
 
-    monkeypatch.delenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", raising=False)
+    verified_status = tmp_path / "verified_600519.yaml"
+    verified_status.write_text(
+        'a:\n'
+        '  sh600519:\n'
+        '    name: 贵州茅台\n'
+        '    listing_date: "2001-08-27"\n'
+        '    source: "SSE 600519 交易日证据"\n'
+        '    suspensions: []\n'
+        '    verified_trading_ranges:\n'
+        '      - start: "2026-12-07"\n'
+        '        end: "2026-12-09"\n'
+        '        source: "SSE 2026-12 交易状态"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", str(verified_status))
 
     def _fail(*args, **kwargs):
         raise ConnectionError("429")
@@ -2558,6 +2572,97 @@ def test_p1_mcp_000016_halt_dirty_bar_and_missing_resumption_switches_or_no_csv(
     )
     assert err.startswith("Error calling query_stock:")
     assert not no_csv.exists()
+
+
+def test_p2_mcp_000016_april_unverified_default_then_configured_halt_and_missing_resumption(monkeypatch, tmp_path):
+    """P2: 000016 默认快照仅有8月停牌，查4月28~30缺29日必须报'个券交易状态未核实'；配置4/29停牌后写2行；删30日则切源或拒收。"""
+    from local_datasource import server
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+
+    april_28_30 = pd.DataFrame({
+        "date": ["2026-04-28", "2026-04-30"],
+        "open": [4.1, 4.2],
+        "high": [4.2, 4.3],
+        "low": [4.0, 4.1],
+        "close": [4.15, 4.25],
+        "volume": [10000.0, 12000.0],
+    })
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: april_28_30.copy())
+
+    # 步骤 A：默认快照（仅有 8 月停牌，不知道 4/29）→ 拒绝落盘且诚实报"个券交易状态未核实"，绝不误报"已确认应有交易"
+    monkeypatch.delenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", raising=False)
+    monkeypatch.delenv("LOCAL_DATASOURCE_LISTING_DATES_FILE", raising=False)
+    get_router().reset()
+    csv_a = tmp_path / "000016_april_default.csv"
+    err_a = server.query_stock(
+        ticker="000016", market="a", start_date="2026-04-28", end_date="2026-04-30",
+        file_path=str(csv_a), adjust="qfq",
+    )
+    assert not csv_a.exists()
+    assert "个券交易状态未核实" in err_a
+    assert "已确认应有交易" not in err_a
+
+    # 步骤 B：通过 LOCAL_DATASOURCE_SECURITY_STATUS_FILE 加入官方 2026-04-29 停牌公告 → 成功写出 2 行（04-28、04-30）
+    custom_status = tmp_path / "custom_000016_april.yaml"
+    custom_status.write_text(
+        'a:\n'
+        '  sz000016:\n'
+        '    name: 深康佳A\n'
+        '    listing_date: "1992-03-27"\n'
+        '    source: "SZSE 2026-04-29"\n'
+        '    suspensions:\n'
+        '      - start: "2026-04-29"\n'
+        '        end: "2026-04-29"\n'
+        '        source: "SZSE 2026-04-29 停牌公告"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", str(custom_status))
+    get_router().reset()
+    csv_b = tmp_path / "000016_april_configured.csv"
+    res_b = server.query_stock(
+        ticker="000016", market="a", start_date="2026-04-28", end_date="2026-04-30",
+        file_path=str(csv_b), adjust="qfq",
+    )
+    assert "Rows: 2" in res_b
+    df_b = pd.read_csv(csv_b)
+    assert df_b["date"].tolist() == ["2026-04-28", "2026-04-30"]
+
+    # 步骤 C1：在步骤 B 基础上删掉 04-30，备源腾讯完整 → 切源写 2 行
+    only_28 = april_28_30.iloc[[0]].copy()
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: only_28.copy())
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: april_28_30.copy())
+    get_router().reset()
+    csv_c1 = tmp_path / "000016_april_switch.csv"
+    res_c1 = server.query_stock(
+        ticker="000016", market="a", start_date="2026-04-28", end_date="2026-04-30",
+        file_path=str(csv_c1), adjust="qfq",
+    )
+    assert "Rows: 2" in res_c1
+    assert "Source: tencent (fallback)" in res_c1
+    assert pd.read_csv(csv_c1)["date"].tolist() == ["2026-04-28", "2026-04-30"]
+
+    # 步骤 C2：备源也缺 04-30 → 拒绝落盘（无 CSV）且不把未覆盖的 04-30 误称为已确认
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: only_28.copy())
+    get_router().reset()
+    csv_c2 = tmp_path / "000016_april_fail.csv"
+    err_c2 = server.query_stock(
+        ticker="000016", market="a", start_date="2026-04-28", end_date="2026-04-30",
+        file_path=str(csv_c2), adjust="qfq",
+    )
+    assert not csv_c2.exists()
+    assert "个券交易状态未核实" in err_c2
+    assert "已确认应有交易" not in err_c2
+
 
 
 

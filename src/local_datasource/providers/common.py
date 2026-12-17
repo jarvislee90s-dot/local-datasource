@@ -238,7 +238,7 @@ class CnDailyExpectedPlan:
     closed_end: str
     expected_days: tuple[str, ...]
     listing_date: str | None = None
-    status_verified: bool = False
+    verified_trading_days: frozenset[str] = frozenset()
     excluded_full_day_halts: frozenset[str] = frozenset()
 
 
@@ -248,7 +248,7 @@ def build_cn_daily_expected_plan(
     *,
     listing_date: str | None = None,
     suspended_days: set[str] | frozenset[str] | None = None,
-    status_verified: bool = False,
+    verified_trading_days: set[str] | frozenset[str] | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> CnDailyExpectedPlan:
     """计算 A 股日线在 [start_date, end_date] 内的有效区间与应有已收盘交易日列表。"""
@@ -262,13 +262,16 @@ def build_cn_daily_expected_plan(
     excluded_halts = frozenset(
         str(d).strip()[:10] for d in (suspended_days or ()) if str(d).strip()
     )
+    norm_verified = frozenset(
+        str(d).strip()[:10] for d in (verified_trading_days or ()) if str(d).strip()
+    )
     if not start_date or not end_date:
         return CnDailyExpectedPlan(
             effective_start=norm_listing or (start_date[:10] if start_date else ""),
             closed_end=min(end_date[:10], today_sh if is_today_closed else yesterday_sh) if end_date else "",
             expected_days=(),
             listing_date=norm_listing,
-            status_verified=status_verified,
+            verified_trading_days=norm_verified,
             excluded_full_day_halts=excluded_halts,
         )
 
@@ -290,7 +293,7 @@ def build_cn_daily_expected_plan(
         closed_end=closed_end,
         expected_days=expected_days,
         listing_date=norm_listing,
-        status_verified=status_verified,
+        verified_trading_days=norm_verified,
         excluded_full_day_halts=excluded_halts,
     )
 
@@ -304,7 +307,7 @@ def guard_cn_daily_coverage(
     source: str = "tencent",
     listing_date: str | None = None,
     suspended_days: set[str] | frozenset[str] | None = None,
-    status_verified: bool = False,
+    verified_trading_days: set[str] | frozenset[str] | None = None,
     expected_plan: CnDailyExpectedPlan | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> pd.DataFrame:
@@ -317,7 +320,7 @@ def guard_cn_daily_coverage(
         end_date,
         listing_date=listing_date,
         suspended_days=suspended_days,
-        status_verified=status_verified,
+        verified_trading_days=verified_trading_days,
         now_fn=now_fn,
     )
 
@@ -340,13 +343,14 @@ def guard_cn_daily_coverage(
     actual_days = set(parsed_dates.dropna())
     missing = [d for d in plan.expected_days if d not in actual_days]
     if missing:
-        if plan.status_verified:
+        confirmed_missing = [d for d in missing if d in plan.verified_trading_days]
+        if confirmed_missing and len(confirmed_missing) == len(missing):
             raise CoverageError(
                 f"日线数据(源: {source})已确认应有交易但缺失 {len(missing)} 个已收盘交易日"
                 f"(首个缺失: {missing[0]}), 请从 Wind/终端导出 Excel 提供补数"
             )
         raise CoverageError(
-            f"日线数据(源: {source})缺失 {len(missing)} 个已收盘交易日且未核实个券上市/停复牌状态"
+            f"日线数据(源: {source})缺失 {len(missing)} 个已收盘交易日且个券交易状态未核实"
             f"(首个缺失: {missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数"
         )
     return out
