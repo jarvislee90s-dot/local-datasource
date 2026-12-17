@@ -48,6 +48,7 @@ class RoutingConfig:
     disabled_sources: list[str] = field(default_factory=list)
     cooldown_steps: list[int] = field(default_factory=lambda: [180, 600, 1800])
     timeout_seconds: float = 15.0
+    security_status_file: str | None = None
 
 
 @dataclass

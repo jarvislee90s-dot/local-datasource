@@ -55,6 +55,7 @@ def test_routing_config_defaults():
     assert cfg.routing.disabled_sources == []
     assert cfg.routing.cooldown_steps == [180, 600, 1800]
     assert cfg.routing.timeout_seconds == 15.0
+    assert cfg.routing.security_status_file is None
 
 
 def test_routing_config_loaded_from_yaml(tmp_path):
@@ -63,10 +64,12 @@ def test_routing_config_loaded_from_yaml(tmp_path):
         "routing:\n"
         "  disabled_sources: [eastmoney]\n"
         "  cooldown_steps: [60, 300]\n"
-        "  timeout_seconds: 10.0\n",
+        "  timeout_seconds: 10.0\n"
+        "  security_status_file: ./custom_status.yaml\n",
         encoding="utf-8",
     )
     cfg = load_config(str(cfg_file))
     assert cfg.routing.disabled_sources == ["eastmoney"]
     assert cfg.routing.cooldown_steps == [60, 300]
     assert cfg.routing.timeout_seconds == 10.0
+    assert cfg.routing.security_status_file == "./custom_status.yaml"

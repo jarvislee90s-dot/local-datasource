@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from importlib import resources
 from pathlib import Path
@@ -16,8 +17,11 @@ import pandas as pd
 import requests
 import yaml
 
+from local_datasource.config import load_config
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
+    CnDailyExpectedPlan,
+    build_cn_daily_expected_plan,
     fetch_tencent_minute,
     fetch_yahoo_daily,
     guard_cn_daily_coverage,
@@ -100,32 +104,133 @@ def _a_digits(symbol: str) -> str:
     return re.sub(r"^(sh|sz|bj)", "", symbol, flags=re.IGNORECASE)
 
 
-def resolve_trusted_listing_date(symbol: str, market: str = "a") -> str | None:
-    """从包内可信上市日元数据查询上市日期（仅支持 market='a'；未收录返回 None，绝不从行情反推）。"""
-    if market != "a":
-        return None
-    norm = _normalize_a_code(str(symbol or "").strip().lower())
-    if not norm:
-        return None
-    override_path = os.environ.get("LOCAL_DATASOURCE_LISTING_DATES_FILE", "").strip()
-    if override_path:
-        text = Path(override_path).read_text(encoding="utf-8")
-    else:
-        text = (
-            resources.files("local_datasource")
-            .joinpath("assets/listing_dates.yaml")
-            .read_text(encoding="utf-8")
-        )
-    data = yaml.safe_load(text) or {}
+@dataclass(frozen=True)
+class SecurityTradingEvidence:
+    """A 股个券可信交易状态证据（上市日 + 停复牌区间）。"""
+
+    listing_date: str | None = None
+    suspended_days: frozenset[str] = frozenset()
+    status_verified: bool = False
+    source: str | None = None
+
+
+def _parse_registry_market_map(raw_text: str) -> dict[str, dict]:
+    data = yaml.safe_load(raw_text) or {}
     if not isinstance(data, dict):
-        return None
+        return {}
     market_map = data.get("a")
     if not isinstance(market_map, dict):
-        return None
-    val = market_map.get(norm)
-    if isinstance(val, str) and val.strip():
-        return val.strip()[:10]
-    return None
+        return {}
+    parsed: dict[str, dict] = {}
+    for raw_sym, entry in market_map.items():
+        sym = str(raw_sym).strip().lower()
+        if not sym:
+            continue
+        if isinstance(entry, dict):
+            parsed[sym] = dict(entry)
+        elif isinstance(entry, str) and entry.strip():
+            parsed[sym] = {"listing_date": entry.strip()[:10], "suspensions": []}
+    return parsed
+
+
+def load_security_status_registry() -> dict[str, dict]:
+    """按优先级加载沪深 A 股个券交易状态可信证据快照。
+
+    优先级:
+      1. 环境变量 ``LOCAL_DATASOURCE_SECURITY_STATUS_FILE``
+      2. ``config.yaml`` 中 ``routing.security_status_file``
+      3. 包内置 ``assets/security_status.yaml``（并兼容旧 ``LOCAL_DATASOURCE_LISTING_DATES_FILE`` / ``assets/listing_dates.yaml``）
+    """
+    env_status_path = os.environ.get("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", "").strip()
+    cfg_status_path = (load_config().routing.security_status_file or "").strip() if not env_status_path else ""
+
+    if env_status_path:
+        registry = _parse_registry_market_map(Path(env_status_path).read_text(encoding="utf-8"))
+    elif cfg_status_path:
+        registry = _parse_registry_market_map(Path(cfg_status_path).read_text(encoding="utf-8"))
+    else:
+        status_res = resources.files("local_datasource").joinpath("assets/security_status.yaml")
+        if status_res.is_file():
+            registry = _parse_registry_market_map(status_res.read_text(encoding="utf-8"))
+        else:
+            legacy_res = resources.files("local_datasource").joinpath("assets/listing_dates.yaml")
+            registry = _parse_registry_market_map(legacy_res.read_text(encoding="utf-8")) if legacy_res.is_file() else {}
+
+    legacy_env_path = os.environ.get("LOCAL_DATASOURCE_LISTING_DATES_FILE", "").strip()
+    if legacy_env_path:
+        legacy_map = _parse_registry_market_map(Path(legacy_env_path).read_text(encoding="utf-8"))
+        for sym, entry in legacy_map.items():
+            if sym not in registry:
+                registry[sym] = entry
+            elif not registry[sym].get("listing_date") and entry.get("listing_date"):
+                registry[sym]["listing_date"] = entry["listing_date"]
+    elif not env_status_path and not cfg_status_path:
+        legacy_res = resources.files("local_datasource").joinpath("assets/listing_dates.yaml")
+        if legacy_res.is_file():
+            legacy_map = _parse_registry_market_map(legacy_res.read_text(encoding="utf-8"))
+            for sym, entry in legacy_map.items():
+                if sym not in registry:
+                    registry[sym] = entry
+
+    return registry
+
+
+def resolve_security_trading_evidence(
+    symbol: str,
+    market: str = "a",
+    *,
+    listing_date: str | None = None,
+    suspended_days: set[str] | frozenset[str] | None = None,
+) -> SecurityTradingEvidence:
+    """按请求解析个券可信交易日证据（上市日 + 停复牌区间），绝不从行情反推。"""
+    explicit_listing = listing_date.strip()[:10] if isinstance(listing_date, str) and listing_date.strip() else None
+    explicit_susp = {str(d).strip()[:10] for d in (suspended_days or ()) if str(d).strip()}
+
+    if market != "a":
+        return SecurityTradingEvidence(
+            listing_date=explicit_listing,
+            suspended_days=frozenset(explicit_susp),
+            status_verified=bool(explicit_listing or explicit_susp),
+            source=None,
+        )
+
+    norm = _normalize_a_code(str(symbol or "").strip().lower())
+    registry = load_security_status_registry()
+    entry = registry.get(norm) if norm else None
+
+    reg_listing: str | None = None
+    reg_susp: set[str] = set()
+    reg_source: str | None = None
+    if isinstance(entry, dict):
+        raw_listing = entry.get("listing_date")
+        if isinstance(raw_listing, str) and raw_listing.strip():
+            reg_listing = raw_listing.strip()[:10]
+        raw_source = entry.get("source")
+        if isinstance(raw_source, str) and raw_source.strip():
+            reg_source = raw_source.strip()
+        for item in entry.get("suspensions") or ():
+            if not isinstance(item, dict):
+                continue
+            s_start = str(item.get("start") or "").strip()[:10]
+            s_end = str(item.get("end") or "").strip()[:10]
+            if s_start and s_end and s_start <= s_end:
+                for d in pd.date_range(s_start, s_end, freq="D"):
+                    reg_susp.add(d.strftime("%Y-%m-%d"))
+
+    eff_listing = explicit_listing or reg_listing
+    eff_susp = frozenset(reg_susp | explicit_susp)
+    status_verified = (entry is not None) or bool(explicit_listing) or bool(explicit_susp)
+    return SecurityTradingEvidence(
+        listing_date=eff_listing,
+        suspended_days=eff_susp,
+        status_verified=status_verified,
+        source=reg_source,
+    )
+
+
+def resolve_trusted_listing_date(symbol: str, market: str = "a") -> str | None:
+    """从可信个券交易状态元数据查询上市日期（仅支持 market='a'；未收录返回 None，绝不从行情反推）。"""
+    return resolve_security_trading_evidence(symbol, market=market).listing_date
 
 
 def _yahoo_candidate(
@@ -283,7 +388,9 @@ def _query_stock_a_daily(
     end_fmt: str,
     adjust: str,
     listing_date: str | None = None,
-    suspended_days: set[str] | None = None,
+    suspended_days: set[str] | frozenset[str] | None = None,
+    status_verified: bool = False,
+    expected_plan: CnDailyExpectedPlan | None = None,
 ) -> list[SourceCandidate]:
     symbol = _normalize_a_code(ticker)
     digits = _a_digits(symbol)
@@ -301,6 +408,8 @@ def _query_stock_a_daily(
                 adjust=adjust,
                 listing_date=listing_date,
                 suspended_days=suspended_days,
+                status_verified=status_verified,
+                expected_plan=expected_plan,
             ),
             "stock_daily",
             transforms=[scale_volume_lots_to_shares],
@@ -384,6 +493,8 @@ def _query_stock_a_daily(
                 source=vendor,
                 listing_date=listing_date,
                 suspended_days=suspended_days,
+                status_verified=status_verified,
+                expected_plan=expected_plan,
             )
 
         return SourceCandidate(
@@ -561,11 +672,21 @@ def query_stock(
 
     start_fmt = datetime.strptime(start_date, "%Y-%m-%d").strftime("%Y%m%d")
     end_fmt = datetime.strptime(end_date, "%Y-%m-%d").strftime("%Y%m%d")
-    effective_listing = listing_date or (
-        resolve_trusted_listing_date(ticker, market="a") if market == "a" else None
-    )
 
     if market == "a":
+        evidence = resolve_security_trading_evidence(
+            ticker,
+            market="a",
+            listing_date=listing_date,
+            suspended_days=suspended_days,
+        )
+        expected_plan = build_cn_daily_expected_plan(
+            start_date,
+            end_date,
+            listing_date=evidence.listing_date,
+            suspended_days=evidence.suspended_days,
+            status_verified=evidence.status_verified,
+        )
         candidates = _query_stock_a_daily(
             ticker,
             start_date,
@@ -573,8 +694,10 @@ def query_stock(
             start_fmt,
             end_fmt,
             adjust,
-            listing_date=effective_listing,
-            suspended_days=suspended_days,
+            listing_date=evidence.listing_date,
+            suspended_days=evidence.suspended_days,
+            status_verified=evidence.status_verified,
+            expected_plan=expected_plan,
         )
     elif market == "hk":
         candidates = _query_stock_hk_daily(

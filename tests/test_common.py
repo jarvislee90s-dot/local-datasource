@@ -564,7 +564,7 @@ def test_guard_cn_daily_coverage_core_and_unverified_years():
 
     # 2) 缺 2026-12-08 抛 CoverageError，消息含源、缺失数、首个缺失日和补数指引
     df_missing_mid = _daily_df(["2026-12-07", "2026-12-09"])
-    with pytest.raises(CoverageError, match=r"tencent.*缺失 1 个已收盘交易日\(首个缺失: 2026-12-08\).*补数"):
+    with pytest.raises(CoverageError, match=r"tencent.*缺失 1 个已收盘交易日.*首个缺失: 2026-12-08.*补数"):
         guard_cn_daily_coverage(
             df_missing_mid, "2026-12-07", "2026-12-09", source="tencent", now_fn=after_close_now,
         )
@@ -616,3 +616,63 @@ def test_guard_cn_daily_coverage_core_and_unverified_years():
     empty_df = pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
     assert guard_cn_daily_coverage(empty_df, "2026-12-07", "2026-12-09").empty
     assert len(guard_cn_daily_coverage(df_missing_mid, None, "2026-12-09")) == 2
+
+
+def test_build_cn_daily_expected_plan_strips_pre_ipo_and_distinguishes_verified():
+    """CnDailyExpectedPlan 统一计算有效区间，裁掉上市前脏行，并区分未核实 vs 已确认缺失。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import (
+        CnDailyExpectedPlan,
+        CoverageError,
+        build_cn_daily_expected_plan,
+        guard_cn_daily_coverage,
+    )
+
+    cn_tz = timezone(timedelta(hours=8))
+    after_close_now = lambda: real_datetime(2026, 12, 9, 15, 10, 0, tzinfo=cn_tz)
+
+    plan = build_cn_daily_expected_plan(
+        "2026-11-09",
+        "2026-11-12",
+        listing_date="2026-11-10",
+        status_verified=True,
+        now_fn=after_close_now,
+    )
+    assert isinstance(plan, CnDailyExpectedPlan)
+    assert plan.effective_start == "2026-11-10"
+    assert plan.closed_end == "2026-11-12"
+    assert plan.expected_days == ("2026-11-10", "2026-11-11", "2026-11-12")
+    assert plan.listing_date == "2026-11-10"
+    assert plan.status_verified is True
+
+    # 混入上市前脏行 2026-11-09 时，必须被彻底裁掉
+    dirty_df = pd.DataFrame({
+        "date": ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12"],
+        "open": [999.0, 10.0, 11.0, 12.0],
+        "high": [999.0, 10.5, 11.5, 12.5],
+        "low": [999.0, 9.5, 10.5, 11.5],
+        "close": [999.0, 10.2, 11.2, 12.2],
+        "volume": [9999.0, 1000.0, 1000.0, 1000.0],
+    })
+    cleaned = guard_cn_daily_coverage(
+        dirty_df,
+        "2026-11-09",
+        "2026-11-12",
+        source="sina",
+        expected_plan=plan,
+    )
+    assert cleaned["date"].tolist() == ["2026-11-10", "2026-11-11", "2026-11-12"]
+
+    # 区分未核实 vs 已确认缺失
+    gap_df = dirty_df.iloc[[1, 3]].copy()
+    with pytest.raises(CoverageError, match="已确认应有交易但缺失"):
+        guard_cn_daily_coverage(gap_df, "2026-11-09", "2026-11-12", source="sina", expected_plan=plan)
+
+    unverified_plan = build_cn_daily_expected_plan(
+        "2026-11-10",
+        "2026-11-12",
+        status_verified=False,
+        now_fn=after_close_now,
+    )
+    with pytest.raises(CoverageError, match="未核实个券"):
+        guard_cn_daily_coverage(gap_df, "2026-11-10", "2026-11-12", source="sina", expected_plan=unverified_plan)

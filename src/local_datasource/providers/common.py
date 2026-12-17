@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Callable, Literal
 
@@ -229,6 +230,66 @@ def is_cn_trading_day(day: str | pd.Timestamp) -> bool:
     return ts.weekday() < 5 and ts.strftime("%Y-%m-%d") not in _CN_MARKET_HOLIDAYS
 
 
+@dataclass(frozen=True)
+class CnDailyExpectedPlan:
+    """A 股日线有效区间与应有已收盘交易日计划（单次请求内跨源复用）。"""
+
+    effective_start: str
+    closed_end: str
+    expected_days: tuple[str, ...]
+    listing_date: str | None = None
+    status_verified: bool = False
+
+
+def build_cn_daily_expected_plan(
+    start_date: str | None,
+    end_date: str | None,
+    *,
+    listing_date: str | None = None,
+    suspended_days: set[str] | frozenset[str] | None = None,
+    status_verified: bool = False,
+    now_fn: Callable[[], datetime] | None = None,
+) -> CnDailyExpectedPlan:
+    """计算 A 股日线在 [start_date, end_date] 内的有效区间与应有已收盘交易日列表。"""
+    raw_now = (now_fn or cn_now)()
+    now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
+    today_sh = now_sh.strftime("%Y-%m-%d")
+    is_today_closed = now_sh.strftime("%H:%M:%S") >= "15:05:00"
+    yesterday_sh = (now_sh - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    norm_listing = listing_date[:10] if listing_date else None
+    if not start_date or not end_date:
+        return CnDailyExpectedPlan(
+            effective_start=norm_listing or (start_date[:10] if start_date else ""),
+            closed_end=min(end_date[:10], today_sh if is_today_closed else yesterday_sh) if end_date else "",
+            expected_days=(),
+            listing_date=norm_listing,
+            status_verified=status_verified,
+        )
+
+    effective_start = max(start_date[:10], norm_listing) if norm_listing else start_date[:10]
+    closed_end = min(end_date[:10], today_sh if is_today_closed else yesterday_sh)
+    if effective_start > closed_end:
+        expected_days: tuple[str, ...] = ()
+    else:
+        susp = suspended_days or set()
+        expected_days = tuple(
+            d_str
+            for d in pd.date_range(effective_start, closed_end, freq="D")
+            if d.year in _CN_VERIFIED_YEARS
+            and is_cn_trading_day(d)
+            and (d_str := d.strftime("%Y-%m-%d")) not in susp
+        )
+
+    return CnDailyExpectedPlan(
+        effective_start=effective_start,
+        closed_end=closed_end,
+        expected_days=expected_days,
+        listing_date=norm_listing,
+        status_verified=status_verified,
+    )
+
+
 def guard_cn_daily_coverage(
     df: pd.DataFrame,
     start_date: str | None,
@@ -237,43 +298,46 @@ def guard_cn_daily_coverage(
     date_col: str = "date",
     source: str = "tencent",
     listing_date: str | None = None,
-    suspended_days: set[str] | None = None,
+    suspended_days: set[str] | frozenset[str] | None = None,
+    status_verified: bool = False,
+    expected_plan: CnDailyExpectedPlan | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> pd.DataFrame:
-    """A 股日线已核实交易日覆盖守卫：仅对已核实年份（2025-2026）校验已收盘交易日是否完整。"""
+    """A 股日线已核实交易日覆盖守卫：裁掉上市前脏行，并仅对已核实年份（2025-2026）校验已收盘交易日是否完整。"""
     if df is None or df.empty or not start_date or not end_date:
         return df
 
-    raw_now = (now_fn or cn_now)()
-    now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
-    today_sh = now_sh.strftime("%Y-%m-%d")
-    is_today_closed = now_sh.strftime("%H:%M:%S") >= "15:05:00"
-    yesterday_sh = (now_sh - timedelta(days=1)).strftime("%Y-%m-%d")
+    plan = expected_plan or build_cn_daily_expected_plan(
+        start_date,
+        end_date,
+        listing_date=listing_date,
+        suspended_days=suspended_days,
+        status_verified=status_verified,
+        now_fn=now_fn,
+    )
 
-    effective_start = max(start_date[:10], listing_date[:10]) if listing_date else start_date[:10]
-    closed_end = min(end_date[:10], today_sh if is_today_closed else yesterday_sh)
-    if effective_start > closed_end:
-        return df
+    out = df
+    parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+    if plan.listing_date:
+        out = out[parsed_dates >= plan.listing_date].reset_index(drop=True)
+        parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
 
-    susp = suspended_days or set()
-    expected_days = [
-        d_str
-        for d in pd.date_range(effective_start, closed_end, freq="D")
-        if d.year in _CN_VERIFIED_YEARS
-        and is_cn_trading_day(d)
-        and (d_str := d.strftime("%Y-%m-%d")) not in susp
-    ]
-    if not expected_days:
-        return df
+    if not plan.expected_days:
+        return out
 
-    actual_days = set(pd.to_datetime(df[date_col], errors="coerce").dropna().dt.strftime("%Y-%m-%d"))
-    missing = [d for d in expected_days if d not in actual_days]
+    actual_days = set(parsed_dates.dropna())
+    missing = [d for d in plan.expected_days if d not in actual_days]
     if missing:
+        if plan.status_verified:
+            raise CoverageError(
+                f"日线数据(源: {source})已确认应有交易但缺失 {len(missing)} 个已收盘交易日"
+                f"(首个缺失: {missing[0]}), 请从 Wind/终端导出 Excel 提供补数"
+            )
         raise CoverageError(
-            f"日线数据(源: {source})缺失 {len(missing)} 个已收盘交易日(首个缺失: {missing[0]}), "
-            f"请从 Wind/终端导出 Excel 提供补数"
+            f"日线数据(源: {source})缺失 {len(missing)} 个已收盘交易日且未核实个券上市/停复牌状态"
+            f"(首个缺失: {missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数"
         )
-    return df
+    return out
 
 
 def guard_minute_depth(
