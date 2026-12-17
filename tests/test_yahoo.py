@@ -508,3 +508,32 @@ def test_eastmoney_us_sends_market_prefixed_secid(monkeypatch, tmp_path):
     assert df["turnover"].iloc[0] == pytest.approx(0.005)
 
 
+def test_akshare_empty_data_switches_without_cooling_sina(monkeypatch, tmp_path):
+    """美股冷门代码在 _query_akshare 返回空表切源后，不得导致 sina 进入冷却。"""
+    get_router().reset()
+
+    monkeypatch.setattr(
+        yh.ak,
+        "stock_us_hist_sina",
+        lambda symbol: pd.DataFrame({"date": []}),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        yh,
+        "_query_eastmoney_us",
+        lambda ticker, start_date, end_date: pd.DataFrame({
+            "date": [_today(-1), _today()],
+            "open": [10.0, 10.5],
+            "high": [11.0, 11.2],
+            "low": [9.8, 10.2],
+            "close": [10.5, 11.0],
+            "volume": [100, 200],
+        }),
+    )
+
+    path, summary = query_yfinance("OBSCURE", file_path=str(tmp_path / "obscure.csv"), use_yfinance=False)
+    assert os.path.exists(path)
+    assert "Source: eastmoney (fallback)" in summary
+    assert get_router().is_in_cooldown("sina") is False
+
+

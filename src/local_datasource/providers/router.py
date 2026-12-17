@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
+import re
 import threading
 import time
 from typing import Literal
@@ -85,6 +86,7 @@ class _VendorHealth:
     failures: int = 0
     cooldown_until: float = 0.0
     region: Region | None = None
+    last_probe_at: float = 0.0
 
 
 def classify_error(exc: Exception) -> Literal["business", "empty", "coverage", "hard"]:
@@ -111,7 +113,7 @@ def classify_error(exc: Exception) -> Literal["business", "empty", "coverage", "
     msg = str(exc).lower()
     if any(kw in msg for kw in _HARD_ERROR_KEYWORDS):
         return "hard"
-    if any(kw in msg for kw in _EMPTY_ERROR_KEYWORDS):
+    if any(kw in msg for kw in _EMPTY_ERROR_KEYWORDS) or re.search(r"\bno\s+\w*\s*data\b", msg):
         return "empty"
     return "hard"
 
@@ -197,7 +199,7 @@ class SourceRouter:
         dataset: str,
         candidates: Sequence[SourceCandidate],
         *,
-        use_timeout: bool = False,
+        use_timeout: bool = True,
     ) -> FetchResult:
         """按区域偏好与健康状态依次尝试候选数据源，必要时执行 Half-Open 探测。"""
         disabled = set(self._config.disabled_sources)
@@ -227,9 +229,27 @@ class SourceRouter:
         else:
             now = self._clock()
             probe = min(ordered, key=lambda c: self._remaining_cooldown(c.vendor, now))
-            to_try = [probe]
-            skipped = [f"{c.vendor}: 冷却中" for c in ordered if c is not probe]
-            is_half_open = True
+            steps = self._config.cooldown_steps
+            probe_interval = min(15.0, float(steps[0]) / 2.0) if steps else 15.0
+            with self._lock:
+                health = self._vendor_health.get(probe.vendor)
+                throttled = (
+                    health is not None
+                    and health.last_probe_at > 0
+                    and (now - health.last_probe_at) < probe_interval
+                )
+                if not throttled and health is not None:
+                    health.last_probe_at = now
+            if throttled:
+                to_try = []
+                skipped = [
+                    f"{c.vendor}: 冷却且探测节流中" if c is probe else f"{c.vendor}: 冷却中"
+                    for c in ordered
+                ]
+            else:
+                to_try = [probe]
+                skipped = [f"{c.vendor}: 冷却中" for c in ordered if c is not probe]
+                is_half_open = True
 
         attempts: list[str] = []
         last_exc: Exception | None = None

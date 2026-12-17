@@ -458,3 +458,135 @@ def test_all_disabled_sources_raises_value_error() -> None:
             ],
         )
 
+
+def test_router_enforces_timeout_by_default_and_switches_to_backup() -> None:
+    router = SourceRouter(RoutingConfig(timeout_seconds=0.05))
+
+    def slow_fetcher() -> pd.DataFrame:
+        time.sleep(0.25)
+        return _sample_df("slow")
+
+    res = router.fetch(
+        "stock_daily",
+        [
+            SourceCandidate(vendor="slow_src", region="cn", fetcher=slow_fetcher),
+            SourceCandidate(vendor="fast_src", region="cn", fetcher=lambda: _sample_df("fast")),
+        ],
+    )
+    assert res.source == "fast_src"
+    assert res.fallback_from == "slow_src"
+    assert router.is_in_cooldown("slow_src") is True
+
+
+def test_router_no_akshare_data_does_not_cool_sina_for_other_datasets() -> None:
+    router = SourceRouter(RoutingConfig())
+
+    def raise_no_akshare() -> pd.DataFrame:
+        raise ValueError("No akshare data for XYZ")
+
+    res1 = router.fetch(
+        "us_daily",
+        [
+            SourceCandidate(vendor="sina", region="cn", fetcher=raise_no_akshare),
+            SourceCandidate(vendor="eastmoney", region="cn", fetcher=lambda: _sample_df("em")),
+        ],
+    )
+    assert res1.source == "eastmoney"
+    assert res1.fallback_from == "sina"
+    assert router.is_in_cooldown("sina") is False
+
+    res2 = router.fetch(
+        "etf_daily",
+        [
+            SourceCandidate(vendor="sina", region="cn", fetcher=lambda: _sample_df("sina_ok")),
+            SourceCandidate(vendor="eastmoney", region="cn", fetcher=lambda: _sample_df("em")),
+        ],
+    )
+    assert res2.source == "sina"
+    assert res2.fallback_from is None
+
+
+def test_router_half_open_probe_throttled_under_all_cooldown() -> None:
+    clock = FakeClock(7000.0)
+    # cooldown_steps=[180, 600, 1800] -> probe_interval = min(15.0, 180/2) = 15.0s
+    router = SourceRouter(RoutingConfig(cooldown_steps=[180, 600, 1800]), clock=clock)
+
+    calls_a = 0
+    calls_b = 0
+
+    def fail_a() -> pd.DataFrame:
+        nonlocal calls_a
+        calls_a += 1
+        raise ConnectionError("a down")
+
+    def fail_b() -> pd.DataFrame:
+        nonlocal calls_b
+        calls_b += 1
+        raise ConnectionError("b down")
+
+    # 先让 a 连续硬故障 3 次进入 1800s 冷却（b 期间正常）
+    router.fetch(
+        "stock_daily",
+        [
+            SourceCandidate(vendor="a", region="cn", fetcher=fail_a),
+            SourceCandidate(vendor="b", region="cn", fetcher=lambda: _sample_df("b")),
+        ],
+    )
+    clock.advance(180.0)
+    router.fetch(
+        "stock_daily",
+        [
+            SourceCandidate(vendor="a", region="cn", fetcher=fail_a),
+            SourceCandidate(vendor="b", region="cn", fetcher=lambda: _sample_df("b")),
+        ],
+    )
+    clock.advance(600.0)
+    # 第 3 次 a 失败 (1800s)，同时 b 也首次失败 (180s) -> 进入全灭冷却
+    with pytest.raises(ValueError):
+        router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(vendor="a", region="cn", fetcher=fail_a),
+                SourceCandidate(vendor="b", region="cn", fetcher=fail_b),
+            ],
+        )
+    assert calls_a == 3
+    assert calls_b == 1
+
+    # 第 1 次全灭请求：挑剩余冷却最短的 b 探测 1 次并失败（b 冷却升至 600s，仍短于 a 的 1800s）
+    clock.advance(1.0)
+    with pytest.raises(ValueError):
+        router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(vendor="a", region="cn", fetcher=fail_a),
+                SourceCandidate(vendor="b", region="cn", fetcher=fail_b),
+            ],
+        )
+    assert calls_b == 2
+    assert calls_a == 3
+
+    # 紧接着（仅推进 5s，未过 15s 节流间隔）的第 2 次请求：0 次调用上游，直接快速失败
+    clock.advance(5.0)
+    with pytest.raises(ValueError, match="冷却且探测节流中"):
+        router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(vendor="a", region="cn", fetcher=fail_a),
+                SourceCandidate(vendor="b", region="cn", fetcher=fail_b),
+            ],
+        )
+    assert calls_b == 2
+    assert calls_a == 3
+
+    # 推进时间超过 15s 节流间隔后，才允许再次探测
+    clock.advance(11.0)
+    res = router.fetch(
+        "stock_daily",
+        [
+            SourceCandidate(vendor="a", region="cn", fetcher=lambda: _sample_df("a_ok")),
+            SourceCandidate(vendor="b", region="cn", fetcher=lambda: _sample_df("b_ok")),
+        ],
+    )
+    assert res.source == "b"
+

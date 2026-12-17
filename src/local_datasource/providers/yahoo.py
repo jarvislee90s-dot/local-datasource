@@ -15,7 +15,7 @@ import yfinance as yf
 
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import CoverageError, guard_minute_depth
-from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.router import EmptySourceError, SourceCandidate, get_router
 from local_datasource.providers.schema import (
     guard_preflight_minute_span,
     map_direct,
@@ -79,9 +79,11 @@ def _period_to_dates(period: Period, end_date: datetime | None = None) -> tuple[
 def _query_akshare(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
     """通过 akshare 获取美股日线数据并按日期过滤。"""
     df = ak.stock_us_hist_sina(symbol=ticker.upper())
+    if df is None or df.empty:
+        raise EmptySourceError(f"No akshare data for {ticker}")
     df = df[(df["date"] >= start_date) & (df["date"] <= end_date)].copy()
     if df.empty:
-        raise ValueError(f"No akshare data for {ticker}")
+        raise EmptySourceError(f"No akshare data for {ticker}")
     return df
 
 
