@@ -43,11 +43,21 @@ class OutputConfig:
 
 
 @dataclass
+class RoutingConfig:
+    """多源路由与熔断故障转移配置。"""
+    disabled_sources: list[str] = field(default_factory=list)
+    cooldown_steps: list[int] = field(default_factory=lambda: [180, 600, 1800])
+    timeout_seconds: float = 15.0
+    security_status_file: str | None = None
+
+
+@dataclass
 class Config:
     """全局配置对象。"""
     providers: ProvidersConfig = field(default_factory=ProvidersConfig)
     cache: CacheConfig = field(default_factory=CacheConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
 
 
 def _merge_defaults(data: dict[str, Any]) -> Config:
@@ -55,10 +65,12 @@ def _merge_defaults(data: dict[str, Any]) -> Config:
     yahoo = YahooConfig(**data.get("providers", {}).get("yahoo", {}))
     cache = CacheConfig(**(data.get("cache") or {}))
     output = OutputConfig(**(data.get("output") or {}))
+    routing = RoutingConfig(**(data.get("routing") or {}))
     return Config(
         providers=ProvidersConfig(yahoo=yahoo),
         cache=cache,
         output=output,
+        routing=routing,
     )
 
 

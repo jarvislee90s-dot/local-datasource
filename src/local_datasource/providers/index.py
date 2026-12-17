@@ -1,12 +1,12 @@
-"""国内指数 provider:沪深指数(新浪日线 2014 起)+ 中证系列(官网日线)+ 分钟(腾讯)。
+"""国内指数 provider:沪深指数(7 源日线 + 3 源分钟)+ 中证系列(官网/东财 2 源日线)。
 
-中证系列(930xxx/950xxx)新浪源不可用(实测),走中证官网源,拉取较慢(约 10 秒);
+中证系列(930xxx/950xxx)新浪源不可用(实测),走中证官网源或东财回退;
 官网源无分钟数据,请求 period=min 直接报错说明。
 """
 from __future__ import annotations
 
-import re
 from datetime import datetime
+import re
 from typing import Literal
 
 import akshare as ak
@@ -14,14 +14,51 @@ import akshare as ak
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     fetch_tencent_minute,
-    filter_by_date,
+    fetch_yahoo_daily,
+    guard_cn_minute_slots,
     require_minute_range,
     to_compact_date,
     validate_period,
 )
+from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.schema import (
+    ensure_volume_column,
+    guard_preflight_minute_span,
+    map_direct,
+    map_transform,
+    to_baostock_symbol,
+    to_stooq_symbol,
+    to_yahoo_symbol,
+)
+from local_datasource.providers.sources import (
+    fetch_baostock_daily,
+    fetch_sohu_http_daily,
+    fetch_stooq_daily,
+    fetch_tencent_http_min,
+)
 
 
 IndexPeriod = Literal["daily", "min"]
+
+_EM_CN_COLS: dict[str, str] = {
+    "日期": "date",
+    "开盘": "open",
+    "最高": "high",
+    "最低": "low",
+    "收盘": "close",
+    "成交量": "volume",
+    "成交额": "amount",
+}
+
+_EM_MIN_COLS: dict[str, str] = {
+    "时间": "datetime",
+    "开盘": "open",
+    "最高": "high",
+    "最低": "low",
+    "收盘": "close",
+    "成交量": "volume",
+    "成交额": "amount",
+}
 
 
 def _normalize_index_code(symbol: str) -> tuple[str, str]:
@@ -46,6 +83,225 @@ def _normalize_index_code(symbol: str) -> tuple[str, str]:
     raise ValueError(f"Unrecognized index code: {symbol}(示例: 000852 / 930050 / sh000300)")
 
 
+def _index_digits(code: str) -> str:
+    return re.sub(r"^(sh|sz)", "", code, flags=re.IGNORECASE)
+
+
+def _query_index_min(
+    code: str,
+    series: str,
+    freq: str,
+    start_date: str | None,
+    end_date: str | None,
+    file_path: str,
+) -> tuple[str, str]:
+    if series == "csindex":
+        raise ValueError("中证系列官网源无分钟数据,仅支持日线;沪深指数(000/399 开头)支持分钟")
+    require_minute_range(start_date, end_date)
+    guard_preflight_minute_span(freq, start_date, end_date)
+    assert start_date is not None and end_date is not None
+
+    digits = _index_digits(code)
+    freq_str = str(freq).lstrip("m")
+
+    def _fetch_em_min():
+        raw = ak.index_zh_hist_min_em(
+            symbol=digits,
+            period=freq_str,
+            start_date=f"{start_date} 09:30:00",
+            end_date=f"{end_date} 15:00:00",
+        )
+        if raw is not None and not raw.empty:
+            raw = raw.rename(columns=_EM_MIN_COLS)
+            if "datetime" in raw.columns:
+                raw = guard_cn_minute_slots(
+                    raw, start_date, end_date, freq=freq,
+                    dt_col="datetime", source="东财", bar_stamp="end",
+                )
+        return map_direct(
+            raw,
+            "index_min",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    def _fetch_tx_min():
+        raw = fetch_tencent_http_min(code, freq=freq_str)
+        if raw is not None and not raw.empty and "datetime" in raw.columns:
+            raw = guard_cn_minute_slots(
+                raw, start_date, end_date, freq=freq,
+                dt_col="datetime", source="腾讯", bar_stamp="end",
+            )
+        return map_direct(
+            raw,
+            "index_min",
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    candidates = [
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: fetch_tencent_minute(code, freq, start_date, end_date),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=_fetch_em_min,
+        ),
+        SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=_fetch_tx_min,
+        ),
+    ]
+    res = get_router().fetch("index_min", candidates)
+    return format_csv_output(res.df, file_path, source_label=res.format_label())
+
+
+def _query_index_sina_daily(
+    code: str,
+    start_date: str | None,
+    end_date: str | None,
+    file_path: str,
+) -> tuple[str, str]:
+    digits = _index_digits(code)
+    start_fmt = to_compact_date(start_date) if start_date else "19900101"
+    end_fmt = to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d")
+    yahoo_sym = to_yahoo_symbol(code, "index")
+    stooq_sym = to_stooq_symbol(code, "index")
+    bs_sym = to_baostock_symbol(code)
+
+    candidates = [
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.index_zh_daily_sina(symbol=code),
+                "index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.index_zh_hist_em(
+                    symbol=digits,
+                    period="daily",
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                ),
+                "index_daily",
+                rename=_EM_CN_COLS,
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="tencent",
+            region="cn",
+            fetcher=lambda: map_transform(
+                ak.index_zh_daily_tx(
+                    symbol=code,
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                ),
+                "index_daily",
+                transforms=[ensure_volume_column],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="sohu",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_sohu_http_daily(f"zs_{digits}", start_date, end_date),
+                "index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="yahoo",
+            region="overseas",
+            fetcher=lambda: map_direct(
+                fetch_yahoo_daily(
+                    yahoo_sym,
+                    start_date,
+                    end_date,
+                    ["date", "open", "high", "low", "close", "volume"],
+                ),
+                "index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="stooq",
+            region="overseas",
+            fetcher=lambda: map_transform(
+                fetch_stooq_daily(stooq_sym, start_date, end_date),
+                "index_daily",
+                transforms=[ensure_volume_column],
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="baostock",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_baostock_daily(bs_sym, start_date, end_date, adjust="none"),
+                "index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+    res = get_router().fetch("index_daily", candidates)
+    return format_csv_output(res.df, file_path, source_label=res.format_label())
+
+
+def _query_index_csindex_daily(
+    code: str,
+    start_date: str | None,
+    end_date: str | None,
+    file_path: str,
+) -> tuple[str, str]:
+    start = to_compact_date(start_date) if start_date else "19900101"
+    end = to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d")
+
+    candidates = [
+        SourceCandidate(
+            vendor="csindex",
+            region="cn",
+            fetcher=lambda: ak.index_hist_csindex(symbol=code, start_date=start, end_date=end),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_direct(
+                ak.index_zh_hist_em(
+                    symbol=code,
+                    period="daily",
+                    start_date=start,
+                    end_date=end,
+                ),
+                "index_daily",
+                rename=_EM_CN_COLS,
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+    res = get_router().fetch("index_csindex_daily", candidates)
+    return format_csv_output(res.df, file_path, source_label=res.format_label())
+
+
 def query_index(
     symbol: str,
     file_path: str,
@@ -58,7 +314,7 @@ def query_index(
 
     参数:
         symbol: 指数代码,如 ``000852``/``sh000300``/``930050``
-        period: ``daily`` 默认 / ``min``(沪深指数,腾讯源约 8 个交易日)
+        period: ``daily`` 默认 / ``min``(沪深指数,多源路由)
         freq: 分钟粒度 1/5/15/30/60,默认 1
         start_date/end_date: ``YYYY-MM-DD``(min 必填)
     """
@@ -66,24 +322,7 @@ def query_index(
     validate_period(period)
 
     if period == "min":
-        if series == "csindex":
-            raise ValueError("中证系列官网源无分钟数据,仅支持日线;沪深指数(000/399 开头)支持分钟")
-        require_minute_range(start_date, end_date)
-        df = fetch_tencent_minute(code, freq, start_date, end_date)
-        return format_csv_output(df, file_path)
-
+        return _query_index_min(code, series, freq, start_date, end_date, file_path)
     if series == "sina":
-        df = ak.index_zh_daily_sina(symbol=code)
-        if df.empty:
-            raise ValueError(f"No daily data for index {symbol}")
-        df = filter_by_date(df, start_date, end_date)
-    else:  # csindex,慢源(约 10 秒)
-        start = to_compact_date(start_date) if start_date else "19900101"
-        end = to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d")
-        df = ak.index_hist_csindex(symbol=code, start_date=start, end_date=end)
-        if df.empty:
-            raise ValueError(f"No daily data for index {symbol}")
-
-    if df.empty:
-        raise ValueError(f"No data returned for index {symbol}")
-    return format_csv_output(df, file_path)
+        return _query_index_sina_daily(code, start_date, end_date, file_path)
+    return _query_index_csindex_daily(code, start_date, end_date, file_path)

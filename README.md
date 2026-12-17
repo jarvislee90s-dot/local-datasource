@@ -48,8 +48,11 @@
 - ✅ **对齐合并**：多份本库产出的 CSV 按日期合并成宽表（支持周/月重采样），纯本地计算。
 - ✅ **交易规则参数表**：印花税/过户费/涨跌幅/保证金/T+1 等参数按 `as_of` 取当日生效值（含生效区间、来源与四档置信度标注）；商品期货参数不入表、返回查交易所当日结算参数的引导。
 - ✅ **金融输入归一化**：股票/债券的名称、简称、全称、发行人 → 统一代码（`resolve_stock_code` + `bond_issue`）。
-- ✅ **统一 CSV 输出**：每个 tool 都把结果写到 `file_path`，并返回前 5 行预览。
-- ✅ **零 API Key**：所有默认数据源均免费使用。
+- ✅ **多源自动切换与厂商级熔断**：零注册、免 API Key 的境内外多源池（新浪/东财/腾讯/搜狐/Baostock + Yahoo/Stooq/CBOE/同花顺），单源限流、超时或被 IP 拦截时自动切换备选源并按厂商冷却退避；摘要自动附带极简 `Source:` 标注。
+- ✅ **内部口径大表与严格行情守卫**：跨源统一成交量（手→股）、换手率（%→小数）与复权口径；沪深 A 股日线/分钟线执行有限 OHLCV 数值校验、同日/同槽冲突拒收、已核实交易日与交易时间槽覆盖校验，并支持通过 `security_status.yaml` 接入交易所公告上市日与停复牌证据。
+- ✅ **高频前置防拉爆护栏**：分钟线请求在发往上游前自动拦截超安全跨度（`1m ≤ 10 天`、`5/15/30m ≤ 60 天`、`60m/1h ≤ 180 天`），零消耗免费额度并给出日线/重采样替代建议。
+- ✅ **统一 CSV 输出**：每个 tool 都把结果写到 `file_path`，并返回前 5 行预览（含 `Rows/Columns/Source/Date range`）。
+- ✅ **零 API Key**：所有主源、备选源与兜底库均免费免注册使用。
 - ✅ **跨 Agent 复用**：标准 MCP Server，配置一条 `command` 即可接入。
 
 ---
@@ -97,20 +100,20 @@ uv run local-datasource     # 或使用 uv 环境
 
 | 数据类型 | 工具 | 底层接口 | 支持频率 | 历史深度 / 起始时间 | 关键限制与耗时 |
 |---|---|---|---|---|---|
-| A股 / 港股 / 美股 | `query_stock` | `akshare` | 日线（A/HK/US）+ 分钟（仅A股 1/5/15/30/60m） | A/HK/US 日线全历史（A股含换手率/流通股本/成交额）；A股分钟约 **8 个交易日** | 无需 API Key；分钟超覆盖会明确报错并提示补数 |
-| 美股 / 美股 ETF / 全球资产 | `query_yfinance` | `akshare`（默认）/ `yfinance`（分钟、盘前盘后与 `=F`/`=X`/`^` 自动路由） | 日线 + 分钟（含盘前盘后） | 日线按 `period`（`1d`~`max`）或起止日期；分钟受 Yahoo 免费窗口限制 | Yahoo 易限流，日线默认走 `akshare`；分钟超限抛 `CoverageError` |
+| A股 / 港股 / 美股 | `query_stock` | 多源路由（A 股日线 7 源 / 分钟 4 源，港/美日线 5 源：新浪/东财/腾讯/搜狐/Yahoo/Stooq/Baostock） | 日线（A/HK/US）+ 分钟（仅A股 1/5/15/30/60m） | A/HK/US 日线全历史（A股含换手率小数/成交额）；A股分钟前置护栏 `1m≤10天 / 5-30m≤60天 / 60m≤180天` | 无需 API Key；严格复权口径匹配、有限 OHLCV 与交易日/时间槽守卫，支持 `security_status.yaml` 上市日与停牌证据 |
+| 美股 / 美股 ETF / 全球资产 | `query_yfinance` | 多源路由（美股日线 5 源：新浪/东财/腾讯/Yahoo/Stooq；外盘 `=F`/`=X`/`^`：Yahoo/Stooq；分钟与盘前盘后走 `yfinance`） | 日线 + 分钟（含盘前盘后） | 日线按 `period`（`1d`~`max`）或起止日期；分钟受 Yahoo 免费窗口与前置跨度双重守卫 | 自动识别 `yfinance` 吞掉的 `YFRateLimitError` 并冷却切换；分钟超限零请求抛 `CoverageError`/护栏提示 |
 | 世界银行宏观指标 | `query_worldbank` | `wbgapi` | 年频 | 依指标而定（通常 1960 至今） | 需已知指标代码（如 GDP `NY.GDP.MKTP.CD`） |
 | arXiv 学术论文 | `query_arxiv` | `arxiv` | 按检索排序 | 全库 | 返回标题、作者、摘要、PDF 链接 |
 | 中国境内债券 | `query_bond` | `akshare` / 中国货币网直连 | 日频 / 发行静态 | 国债收益率、交易所行情按区间；`issue_info` 全量检索 | `issue_info` 单次约 **75s**（同会话 10 分钟内复用防抖缓存）；无中债估值 YTM |
-| 可转债 | `query_convertible_bond` | `akshare` / 集思录 | 一览/条款静态 + 日/分钟 K线 + 财务三表 | 日线全历史；分钟受免费源限制 | 城投/非上市发行人财务返回引导提示 |
-| 股票名称 → 代码 | `resolve_stock_code` | 新浪 suggest / `akshare` | 实时静态 | — | 支持简称与公司全称；支持省略 `file_path` |
-| 国内期货 | `query_futures` | `akshare`（新浪/交易所） | 日线 + 分钟（1/5/15/30/60m）+ 挂牌清单 | 单合约/主连日线全历史（主连 83 品种自 2005-01-04 或上市日，IF0 自 2017-01-17）；分钟约 **4 个交易日** | 分钟超覆盖报错并提示补数 |
-| 国内指数 | `query_index` | `akshare`（新浪/腾讯/中证官网） | 日线 + 分钟（仅沪深） | 沪深日线 2014 起、分钟约 8 交易日；中证 `930/950` 系列日线全历史 | 中证官网源慢约 **10s** 且无分钟 |
-| A股场内 ETF | `query_etf` | `akshare`（新浪/腾讯） | 日线 + 分钟 | 日线约 2012 起；分钟约 **8 个交易日** | 日线**无复权**（原始价） |
+| 可转债 | `query_convertible_bond` | `akshare`（一览：东财→同花顺）/ 集思录 | 一览/条款静态 + 日/分钟 K线 + 财务三表 | 日线全历史；分钟受前置护栏与免费源限制 | 城投/非上市发行人财务返回引导提示 |
+| 股票名称 → 代码 | `resolve_stock_code` | 多源路由（新浪 suggest → 东财全表） | 实时静态 | — | 支持简称与公司全称；支持省略 `file_path` |
+| 国内期货 | `query_futures` | `akshare`（新浪/交易所） | 日线 + 分钟（1/5/15/30/60m）+ 挂牌清单 | 单合约/主连日线全历史（主连 83 品种自 2005-01-04 或上市日，IF0 自 2017-01-17）；分钟约 **4 个交易日** | 严格保留 `date..settle` 8 列契约；分钟具备前置护栏与深度守卫 |
+| 国内指数 | `query_index` | 多源路由（沪深日线 7 源 / 分钟 3 源：新浪/东财/腾讯/搜狐/Yahoo/Stooq/Baostock；中证：中证官网→东财） | 日线 + 分钟（仅沪深） | 沪深日线 2014 起、分钟受时间槽与前置护栏校验；中证 `930/950` 系列日线全历史 | 中证官网源慢约 **10s** 且无分钟 |
+| A股场内 ETF | `query_etf` | 多源路由（日线 5 源：新浪/东财/腾讯/Yahoo/Stooq；分钟 3 源：新浪/东财/腾讯） | 日线 + 分钟 | 日线约 2012 起；分钟受时间槽与前置护栏校验 | 日线**无复权**（原始价） |
 | 国内期权 | `query_options` | `akshare`（新浪/上交所/CFFEX） | 仅日线 + 月份/合约清单 | 合约挂牌期内日线 | 先查月份/合约再查日线；`file_path` 可省略 |
 | 美股期权 | `query_us_options` | `yfinance` | 到期日清单 / 单到期日期权链（calls/puts） | 当前在市合约 | 先 `kind=expiries` 再 `kind=chain` |
-| 全球利率与波动率 | `query_global_rates` | 东财/新浪/纽约联储/CBOE/Yahoo | 日频 | 美债长端 1990 起、短端近 1000 交易日；EFFR 2000-07 起；VIX 1990 起 | 免 API Key；美元指数东财失败自动回退 Yahoo |
-| 汇率 | `query_fx` | 外汇局/新浪/Yahoo | 日频 / 牌价分页 | 央行中间价 1994 起（25 币种）；中行牌价约 2012 起 | `mid` 单位为 **100 外币 = X 人民币**；`bochina` 起止必填且较慢 |
+| 全球利率与波动率 | `query_global_rates` | 东财/新浪/纽约联储/CBOE/Yahoo/Stooq | 日频 | 美债长端 1990 起、短端近 1000 交易日；EFFR 2000-07 起；VIX 1990 起 | 免 API Key；美元指数 3 源（东财→Yahoo→Stooq），VIX 2 源（CBOE→Yahoo） |
+| 汇率 | `query_fx` | 外汇局/新浪/Yahoo/Stooq | 日频 / 牌价分页 | 央行中间价 1994 起（25 币种）；中行牌价约 2012 起 | `mid` 单位为 **100 外币 = X 人民币**；离岸/交叉盘 2 源（Yahoo→Stooq） |
 | 商品现货 | `query_spot` | `akshare`（上金所/生意社） | 日频 | 上金所 2016-12 起（约 10 年）；生意社按区间 | `sy` 含基差，单次区间最长 **1 年**且逐日抓取较慢 |
 | 多序列对齐合并 | `align_series` | 本地 `pandas` | 日频 / 周重采样 / 月重采样 | 取决于输入 CSV | 纯本地计算不联网；周/月取期末最后一个实际交易日 |
 | 交易规则参数表 | `query_trading_rules` | 包内静态 YAML | 按 `as_of` 生效区间 | 覆盖历史调档至现行规则（157 行） | 纯本地不联网；`commodity_futures` 返回引导行；`file_path` 可省略 |
@@ -142,11 +145,29 @@ uv run local-datasource     # 或使用 uv 环境
 Agent（Claude Code / Codex / Cursor / OpenCode 等）
         ↓ MCP stdio
 local-datasource（本仓库）
-        ↓ 直接调用
-akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
+        ↓ 统一路由 & 口径守卫
+SourceRouter（厂商级熔断/退避/在途限流） + Canonical Schema（直接/转换映射 + OHLCV/覆盖守卫）
+        ↓ 多源并行备选
+akshare / yfinance / baostock（懒加载） / wbgapi / arxiv / requests（腾讯/搜狐/Stooq HTTP 直连）
         ↓ 原始数据源
-新浪 / 腾讯 / 东财数据中心 / 交易所官网 / 中证指数 / 同花顺 / 外汇局 / 上金所 / 生意社 / 纽约联储 / CBOE / Yahoo Finance / World Bank / arxiv.org
+新浪 / 腾讯 / 东财 / 搜狐 / 证券宝 / 交易所官网 / 中证指数 / 同花顺 / 外汇局 / 上金所 / 生意社 / 纽约联储 / CBOE / Yahoo Finance / Stooq / World Bank / arxiv.org
 ```
+
+---
+
+## 多源路由、口径大表与数据质量守卫
+
+为避免单一免费上游触发限流、境内外 IP 拦截或静默返回残缺行情，本仓库内置三层保护机制（零配置开箱可用）：
+
+1. **厂商级共享熔断与故障切换（`providers/router.py`）**：
+   - 采用主流的 **Priority Failover + Vendor-Level Circuit Breaker**：优先复用健康主源以保持数据口径连续；任一厂商发生网络超时、限流（429/403）、列漂移或价格冲突时进入指数退避冷却（默认 `180s → 600s → 1800s`），同会话内全仓工具自动跳过该厂商。
+   - 精细区分五类错误：业务参数错（不切不冷）、单标无数据（切源不冷）、单源覆盖不足 `CoverageError`（切源不冷，全源不足时上抛）、本地在途配额满 `LocalQuotaFullError`（切源不冷健康厂商）、上游硬故障/限流 `UpstreamRateLimitError`/`SchemaDriftError`（切源并冷却）；全源冷却时按 Half-Open 节流探测自愈。
+2. **内部数据集口径大表与双映射（`providers/schema.py`）**：
+   - 外部各渠道统一映射到内部标准表结构，通过**直接映射**与**转换映射**统一单位（东财/腾讯成交量手→股、换手率百分比→小数）与复权口径（严禁把原价当复权或把复权当原价返回）。
+3. **日线/分钟线质量与覆盖守卫（`providers/common.py`）**：
+   - **高频前置护栏**：发请求前拦截超长分钟跨度（`1m ≤ 10 天`、`5/15/30m ≤ 60 天`、`60m/1h ≤ 180 天`），零消耗额度并给出日线/重采样建议。
+   - **A 股分钟时间槽与 OHLCV 守卫**：按 `Asia/Shanghai` 北京时间与粒度校验应有交易时间槽（支持 `1/5/15/30/60m` 与盘前/盘中判定），剔除未来 bar、去重精确重复行、拒收同槽 OHLCV 冲突与无效/非有限数值（`--`/`NaN`/`inf`）。
+   - **沪深 A 股日线覆盖与个券状态证据**：在 `expected_days` 校验前强制执行有限 OHLCV 与同日去重/冲突校验；结合包内可信交易所公告快照 `assets/security_status.yaml`（支持 `LOCAL_DATASOURCE_SECURITY_STATUS_FILE` 与 `config.yaml` 的 `routing.security_status_file` 扩展更新）剔除上市前与可信全日停牌脏行，并按日期严格区分“已确认应有交易缺失”与“个券交易状态未核实”。
 
 ---
 
@@ -167,9 +188,14 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 │   ├── config.py                   # 加载 config.yaml / 环境变量
 │   ├── formatters.py               # 统一 CSV 输出与预览
 │   ├── assets/
-│   │   └── trading_rules.yaml      # 交易规则参数静态表（附录 B 调研，随包分发）
-│   └── providers/                  # 各数据源适配器
-│       ├── common.py               # 共享工具：日期过滤、分钟深度守卫、新浪分钟路径
+│   │   ├── trading_rules.yaml      # 交易规则参数静态表（附录 B 调研，随包分发）
+│   │   ├── security_status.yaml    # 沪深 A 股个券上市日与停复牌公告可信快照（随包分发）
+│   │   └── listing_dates.yaml      # 兼容旧版上市日元数据
+│   └── providers/                  # 各数据源适配器与核心路由层
+│       ├── router.py               # 多源优先级路由、厂商级熔断退避、在途限流与会话区域微调
+│       ├── schema.py               # 内部口径大表、直接/转换映射、跨源代码转换与高频前置护栏
+│       ├── sources.py              # 独立免 Key 适配器：腾讯 HTTP、搜狐 HTTP、Stooq CSV、懒加载 Baostock
+│       ├── common.py               # 共享工具：日期过滤、日线/分钟覆盖与 OHLCV 质量守卫、Yahoo 限流捕获
 │       ├── stock.py                # A/HK/US 股票（日线/A股分钟）+ resolve_stock_code 名称反查
 │       ├── yahoo.py                # 美股/全球资产
 │       ├── worldbank.py            # 世界银行
@@ -200,12 +226,13 @@ akshare / yfinance / wbgapi / arxiv / requests（HTTP 直连）
 - Python >= 3.11.5
 - `mcp`：MCP 服务器框架
 - `akshare`：A股/港股/美股/ETF/债券/可转债 行情
-- `yfinance`：美股/外盘分钟线、盘前盘后、外盘期货/指数/外汇及美股期权链接口
+- `yfinance`：美股/外盘分钟线、盘前盘后、外盘期货/指数/外汇及美股期权链接口（兼境外日线备选源）
+- `baostock`：A 股日线与 5/15/30/60 分钟线免注册懒加载兜底源
 - `wbgapi`：世界银行数据
 - `arxiv`：arXiv 论文搜索
 - `pandas`：数据处理
-- `pyyaml`：配置文件解析
-- `requests`：新浪 suggest API（股票名称反查）
+- `pyyaml`：配置文件与元数据快照解析
+- `requests`：新浪 suggest、腾讯/搜狐/Stooq 公共免 Key 接口直连
 
 可选：
 - `matplotlib`：运行 `samples/generate_samples.py` 绘图
@@ -336,6 +363,13 @@ providers:
 # 下载缓存目录（仅 download CLI 使用；MCP 查询工具不读写缓存）。
 # cache:
 #   data_dir: ./datasource-cache
+
+# 可选：多源路由与熔断参数（零配置即可使用内置默认值）。
+# routing:
+#   disabled_sources: []             # 按需禁用指定上游厂商，如 [eastmoney]
+#   cooldown_steps: [180, 600, 1800] # 连续硬故障冷却阶梯（秒）
+#   timeout_seconds: 15.0            # 单次上游请求超时保护（秒）
+#   security_status_file: null       # 自定义个券上市日/停复牌公告快照 YAML 路径（优先级低于 LOCAL_DATASOURCE_SECURITY_STATUS_FILE）
 ```
 
 ---

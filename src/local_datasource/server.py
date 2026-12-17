@@ -178,7 +178,8 @@ def query_yfinance(
     interval: Annotated[Literal["1m", "5m", "15m", "30m", "60m", "1h", "1d"], Field(description="K-line interval; minute intervals auto-route to yfinance (1m ~7d, 5/15/30m ~60d, 60m ~730d free depth)")] = "1d",
     prepost: Annotated[bool, Field(description="Include pre/post market hours; auto-routes to yfinance")] = False,
 ) -> str:
-    """Query historical prices for US/global tickers. Defaults to akshare (free, no key); set use_yfinance=true to fall back to Yahoo Finance. Minute intervals, prepost=true, and futures/FX/index tickers (=F, =X, ^) auto-route to Yahoo Finance."""
+    """Query historical prices for US/global tickers. Defaults to akshare (free, no key); set use_yfinance=true to fall back to Yahoo Finance. Minute intervals, prepost=true, and futures/FX/index tickers (=F, =X, ^) auto-route to Yahoo Finance.
+    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
     return _safe_summary("query_yfinance", {
         "ticker": ticker, "file_path": file_path, "period": period,
         "start_date": start_date, "end_date": end_date, "use_yfinance": use_yfinance,
@@ -228,7 +229,8 @@ def query_stock(
     period: Annotated[Literal["daily", "min"], Field(description="K-line period (min: A-share only)")] = "daily",
     freq: Annotated[Literal["1", "5", "15", "30", "60"], Field(description="Minute granularity (period=min)")] = "1",
 ) -> str:
-    """Query historical stock prices for A-share, Hong Kong, or US markets. Output is written to file_path as CSV."""
+    """Query historical stock prices for A-share, Hong Kong, or US markets. Output is written to file_path as CSV.
+    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
     return _safe_summary("query_stock", {
         "ticker": ticker, "market": market, "start_date": start_date, "end_date": end_date,
         "file_path": file_path, "adjust": adjust, "period": period, "freq": freq,
@@ -322,7 +324,8 @@ def query_index(
     start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD")] = None,
     end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD")] = None,
 ) -> str:
-    """Query China indices. Output is written to file_path as CSV. 000xxx/399xxx 走新浪(日线自2014起); 930xxx/950xxx 中证系列走官网(慢约10秒). period=min 仅沪深指数(腾讯源约8交易日). 分钟超覆盖时明确报错并给补数指引."""
+    """Query China indices. Output is written to file_path as CSV. 000xxx/399xxx 走新浪(日线自2014起); 930xxx/950xxx 中证系列走官网(慢约10秒). period=min 仅沪深指数(腾讯源约8交易日). 分钟超覆盖时明确报错并给补数指引.
+    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
     return _safe_summary("query_index", {
         "symbol": symbol, "file_path": file_path, "period": period, "freq": freq,
         "start_date": start_date, "end_date": end_date,
@@ -338,7 +341,8 @@ def query_etf(
     start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD")] = None,
     end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD")] = None,
 ) -> str:
-    """Query China onshore-listed ETF. Output is written to file_path as CSV. daily 自约2012年起(新浪,无复权返回原始价); min 腾讯源约8交易日. 分钟超覆盖时明确报错并给补数指引."""
+    """Query China onshore-listed ETF. Output is written to file_path as CSV. daily 自约2012年起(新浪,无复权返回原始价); min 腾讯源约8交易日. 分钟超覆盖时明确报错并给补数指引.
+    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
     return _safe_summary("query_etf", {
         "symbol": symbol, "file_path": file_path, "period": period, "freq": freq,
         "start_date": start_date, "end_date": end_date,

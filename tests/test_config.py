@@ -48,3 +48,28 @@ def test_output_default_dir_and_user_config_fallback(monkeypatch, tmp_path):
 
     cfg = load_config(None)
     assert cfg.output.default_dir == "./custom-out"
+
+
+def test_routing_config_defaults():
+    cfg = _merge_defaults({})
+    assert cfg.routing.disabled_sources == []
+    assert cfg.routing.cooldown_steps == [180, 600, 1800]
+    assert cfg.routing.timeout_seconds == 15.0
+    assert cfg.routing.security_status_file is None
+
+
+def test_routing_config_loaded_from_yaml(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "routing:\n"
+        "  disabled_sources: [eastmoney]\n"
+        "  cooldown_steps: [60, 300]\n"
+        "  timeout_seconds: 10.0\n"
+        "  security_status_file: ./custom_status.yaml\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(str(cfg_file))
+    assert cfg.routing.disabled_sources == ["eastmoney"]
+    assert cfg.routing.cooldown_steps == [60, 300]
+    assert cfg.routing.timeout_seconds == 10.0
+    assert cfg.routing.security_status_file == "./custom_status.yaml"

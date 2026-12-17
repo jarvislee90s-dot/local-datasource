@@ -19,6 +19,14 @@ import pytest
 from local_datasource.providers import common as ds_common
 from local_datasource.providers import fx
 from local_datasource.providers.fx import query_fx
+from local_datasource.providers.router import get_router
+
+
+@pytest.fixture(autouse=True)
+def _reset_router():
+    get_router().reset()
+    yield
+    get_router().reset()
 
 
 # ---------- 参数校验(纯逻辑,不连网) ----------
@@ -214,6 +222,7 @@ def test_usdcnh_outputs_date_close(monkeypatch, tmp_path):
 def test_usdcnh_yahoo_unreachable(monkeypatch, tmp_path):
     """本机被 Yahoo 拒时 yfinance 返回空表 → 报错须含"不可达";异常路径同样含。"""
     monkeypatch.setattr(ds_common.yf, "download", lambda ticker, **kwargs: pd.DataFrame())
+    monkeypatch.setattr(fx, "fetch_stooq_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("stooq blocked")))
     with pytest.raises(ValueError, match="不可达"):
         query_fx(kind="usdcnh", file_path=str(tmp_path / "x.csv"))
 
@@ -270,6 +279,59 @@ def test_cross_pair_normalization(monkeypatch, tmp_path):
 def test_cross_invalid_pair_raises(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="Unrecognized pair"):
         query_fx(kind="cross", file_path=str(tmp_path / "x.csv"), pair="美元/日元")
+
+
+def test_fx_usdcnh_falls_back_from_yahoo_to_stooq(monkeypatch, tmp_path):
+    get_router().reset()
+
+    def fail_yahoo(*args, **kwargs):
+        raise ConnectionError("429")
+
+    def fake_stooq(symbol, start_date=None, end_date=None):
+        assert symbol == "usdcnh"
+        return pd.DataFrame({
+            "date": ["2026-01-06", "2026-01-05"],
+            "open": [7.31, 7.30],
+            "high": [7.32, 7.31],
+            "low": [7.29, 7.28],
+            "close": [7.315, 7.305],
+        })
+
+    monkeypatch.setattr(fx, "_query_yahoo_close", fail_yahoo)
+    monkeypatch.setattr(fx, "fetch_stooq_daily", fake_stooq)
+
+    file_path, summary = query_fx(kind="usdcnh", file_path=str(tmp_path / "u.csv"))
+    assert "Source: stooq (fallback)" in summary
+    out = pd.read_csv(file_path)
+    assert list(out.columns) == ["date", "close"]
+    assert out["date"].tolist() == ["2026-01-05", "2026-01-06"]
+    assert out["close"].tolist() == [7.305, 7.315]
+
+
+def test_fx_cross_falls_back_from_yahoo_to_stooq(monkeypatch, tmp_path):
+    get_router().reset()
+    captured = {}
+
+    def fail_yahoo(*args, **kwargs):
+        raise ConnectionError("429")
+
+    def fake_stooq(symbol, start_date=None, end_date=None):
+        captured["symbol"] = symbol
+        return pd.DataFrame({
+            "date": ["2026-01-06", "2026-01-05"],
+            "close": [1.085, 1.082],
+        })
+
+    monkeypatch.setattr(fx, "_query_yahoo_close", fail_yahoo)
+    monkeypatch.setattr(fx, "fetch_stooq_daily", fake_stooq)
+
+    file_path, summary = query_fx(kind="cross", file_path=str(tmp_path / "c.csv"), pair="EUR/USD")
+    assert captured["symbol"] == "eurusd"
+    assert "Source: stooq (fallback)" in summary
+    out = pd.read_csv(file_path)
+    assert list(out.columns) == ["date", "close"]
+    assert out["date"].tolist() == ["2026-01-05", "2026-01-06"]
+    assert out["close"].tolist() == [1.082, 1.085]
 
 
 # ---------- 集成冒烟(连网,SKIP_INTEGRATION=1 跳过) ----------

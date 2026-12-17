@@ -6,6 +6,14 @@ import pandas as pd
 import pytest
 
 from local_datasource.providers.futures import query_futures
+from local_datasource.providers.router import get_router
+
+
+@pytest.fixture(autouse=True)
+def _reset_router():
+    get_router().reset()
+    yield
+    get_router().reset()
 
 
 # ---------- 归一化(纯函数,不连网) ----------
@@ -178,6 +186,74 @@ def test_query_futures_daily_single_contract_one_sided_start(monkeypatch, tmp_pa
     _, summary = query_futures(symbol="IM2612", file_path=str(tmp_path / "o.csv"),
                                period="daily", start_date="2026-04-21")
     assert "Rows: 2" in summary
+
+
+def test_query_futures_daily_uses_sina_only_and_enforces_8_col_contract(monkeypatch, tmp_path):
+    """单合约期货日线仅走新浪（不回退缺失结算价的东财），且严格守卫 8 列契约。"""
+    from local_datasource.providers import futures
+    get_router().reset()
+
+    em_called = False
+
+    def should_not_call_em(*args, **kwargs):
+        nonlocal em_called
+        em_called = True
+        return pd.DataFrame()
+
+    monkeypatch.setattr(futures.ak, "futures_hist_em", should_not_call_em, raising=False)
+
+    # 1) 新浪缺少 settle 列时，守卫拦截并直接失败，不切到东财
+    bad_df = _fake_daily().drop(columns=["settle"])
+    monkeypatch.setattr(futures.ak, "futures_zh_daily_sina", lambda symbol: bad_df)
+    with pytest.raises(ValueError, match="所有数据源均失败"):
+        query_futures(
+            symbol="IM2612",
+            file_path=str(tmp_path / "bad.csv"),
+            period="daily",
+            start_date="2026-04-21",
+            end_date="2026-04-22",
+        )
+    assert em_called is False
+
+    # 2) 新浪正常返回 8 列时，Source 为 sina 且列顺序严格匹配 8 列契约
+    get_router().reset()
+    monkeypatch.setattr(futures.ak, "futures_zh_daily_sina", lambda symbol: _fake_daily())
+    file_path = str(tmp_path / "ok.csv")
+    _, summary = query_futures(
+        symbol="IM2612",
+        file_path=file_path,
+        period="daily",
+        start_date="2026-04-21",
+        end_date="2026-04-22",
+    )
+    assert "Source: sina" in summary
+    df = pd.read_csv(file_path, encoding="utf-8-sig")
+    assert list(df.columns)[:8] == ["date", "open", "high", "low", "close", "volume", "hold", "settle"]
+
+
+def test_query_futures_min_preflight_guard_blocks_before_network(monkeypatch, tmp_path):
+    """1 分钟线跨度 1 年时应在发网络请求前被高频前置护栏拦截。"""
+    from local_datasource.providers import futures
+    get_router().reset()
+
+    called = False
+
+    def should_not_call(**kwargs):
+        nonlocal called
+        called = True
+        return pd.DataFrame()
+
+    monkeypatch.setattr(futures.ak, "futures_zh_min_sina", should_not_call)
+    with pytest.raises(ValueError, match="高频前置护栏"):
+        query_futures(
+            symbol="IM2612",
+            file_path=str(tmp_path / "m.csv"),
+            period="min",
+            freq="1",
+            start_date="2025-01-01",
+            end_date="2026-01-01",
+        )
+    assert not called
 
 
 # ---------- 集成(连网,SKIP_INTEGRATION=1 跳过) ----------

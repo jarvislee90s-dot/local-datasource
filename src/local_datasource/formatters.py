@@ -23,13 +23,19 @@ def _extract_date_range(df: pd.DataFrame) -> str | None:
     return None
 
 
-def format_csv_output(df: pd.DataFrame, file_path: str, preview_rows: int = 5) -> tuple[str, str]:
+def format_csv_output(
+    df: pd.DataFrame,
+    file_path: str,
+    preview_rows: int = 5,
+    source_label: str | None = None,
+) -> tuple[str, str]:
     """把 DataFrame 输出为 CSV，并返回文件路径与预览文本。
 
     参数:
         df: 待写入的数据
         file_path: 目标 CSV 路径
         preview_rows: 预览行数，默认 5 行（轻量结果 <=20 行且 <=12 列时自动展示全表）
+        source_label: 可选的数据源标注，非空时在摘要中追加 Source 信息
 
     返回:
         (file_path, 包含行数、列数、日期范围和预览的文本摘要)
@@ -46,5 +52,6 @@ def format_csv_output(df: pd.DataFrame, file_path: str, preview_rows: int = 5) -
 
     date_range = _extract_date_range(df)
     range_line = f"\nDate range: {date_range}" if date_range else ""
-    summary = f"CSV written to {file_path}\nRows: {len(df)}, Columns: {len(df.columns)}{range_line}\nPreview:\n{preview}"
+    source_part = f", Source: {source_label}" if source_label else ""
+    summary = f"CSV written to {file_path}\nRows: {len(df)}, Columns: {len(df.columns)}{source_part}{range_line}\nPreview:\n{preview}"
     return file_path, summary

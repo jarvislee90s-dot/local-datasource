@@ -11,3 +11,11 @@ providers:
 # 默认注释（不启用）时使用内置默认 ./datasource-cache。
 # cache:
 #   data_dir: ./datasource-cache
+
+# 多源路由与熔断故障转移配置（默认全自动，无需配置即可开箱使用）。
+# routing:
+#   disabled_sources: []
+#   cooldown_steps: [180, 600, 1800]
+#   timeout_seconds: 15.0
+#   # 可选：指向自定义个券交易状态（上市日/停复牌）YAML 快照；默认使用包内置 assets/security_status.yaml
+#   # security_status_file: ./security_status.yaml

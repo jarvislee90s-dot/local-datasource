@@ -102,8 +102,8 @@ def test_guard_minute_depth_message_contains_range_and_fix_hint():
 def test_guard_minute_depth_passes_when_start_within_coverage():
     """正向对照:请求起点在覆盖区间内不报错(防止守卫退化为永远报错)。"""
     df = pd.DataFrame({
-        "datetime": ["2026-08-26 09:31:00", "2026-08-27 15:00:00"],
-        "open": [1.0, 1.1], "close": [1.0, 1.1],
+        "datetime": ["2026-08-26 09:31:00", "2026-08-26 15:00:00", "2026-08-27 09:31:00", "2026-08-27 15:00:00"],
+        "open": [1.0, 1.05, 1.08, 1.1], "close": [1.0, 1.05, 1.08, 1.1],
     })
     guard_minute_depth(df, start_date="2026-08-26")  # 不抛即通过
 

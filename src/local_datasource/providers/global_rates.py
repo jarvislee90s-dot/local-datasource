@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Literal
 
@@ -29,6 +28,9 @@ from local_datasource.providers.common import (
     filter_by_date,
     require_columns,
 )
+from local_datasource.providers.router import SourceCandidate, get_router
+from local_datasource.providers.schema import map_direct
+from local_datasource.providers.sources import fetch_stooq_daily
 
 
 GlobalRatesKind = Literal["us_treasury", "fed_rate", "dxy", "vix"]
@@ -170,41 +172,56 @@ def _query_dxy_eastmoney() -> pd.DataFrame:
     return df.rename(columns=_EM_DXY_COLUMNS)[_DXY_COLUMNS]
 
 
-def _first_available(
-    sources: Sequence[tuple[str, Callable[[], pd.DataFrame]]],
-    what: str,
-    hint: str = "请检查代理/网络后重试",
-) -> pd.DataFrame:
-    """依次尝试多个数据源,返回首个成功结果;全部失败时报含"不可达"的聚合错误并保留异常链。"""
-    failures: list[str] = []
-    last_exc: Exception | None = None
-    for name, fetch in sources:
-        try:
-            return fetch()
-        except Exception as e:  # noqa: BLE001 - 回退链需吞掉任意源异常
-            failures.append(f"{name}({type(e).__name__}: {e})")
-            last_exc = e
-    raise ValueError(f"{what}均失败(依次尝试: {'; '.join(failures)}),该源在当前网络不可达。{hint}") from last_exc
-
-
-def _query_dxy(start_date: str | None, end_date: str | None) -> pd.DataFrame:
-    """美元指数:东财首选,Yahoo 回退;两源均失败报网络指引并保留原始异常链。"""
-    df = _first_available(
-        (
-            ("东财 index_global_hist_em", lambda: _query_dxy_eastmoney()),
-            (f"yfinance {_DXY_YAHOO_TICKER}", lambda: _query_dxy_yfinance(start_date, end_date)),
+def _query_dxy(start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
+    """美元指数:东财首选,Yahoo/Stooq 回退;全源失败报网络指引并保留原始异常链。"""
+    candidates = [
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: map_direct(
+                _query_dxy_eastmoney(),
+                "global_index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
         ),
-        what="dxy 两数据源",
-        hint="请检查代理/网络后重试(需可达: push2his.eastmoney.com 与 query1.finance.yahoo.com)",
-    )
-    df = filter_by_date(df, start_date, end_date)
+        SourceCandidate(
+            vendor="yahoo",
+            region="overseas",
+            fetcher=lambda: map_direct(
+                _query_dxy_yfinance(start_date, end_date),
+                "global_index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="stooq",
+            region="overseas",
+            fetcher=lambda: map_direct(
+                fetch_stooq_daily("dx.f", start_date, end_date),
+                "global_index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+    try:
+        res = get_router().fetch("dxy", candidates)
+    except ValueError as e:
+        raise ValueError(
+            f"{e} (尝试源: index_global_hist_em, {_DXY_YAHOO_TICKER}, dx.f)。"
+            f"该源在当前网络不可达,请检查代理/网络后重试"
+            f"(需可达: push2his.eastmoney.com、query1.finance.yahoo.com 或 stooq.com)"
+        ) from (e.__cause__ or e)
+    df = filter_by_date(res.df, start_date, end_date)
     df = df.dropna(subset=["close"])  # 与 fed_rate 一致:输出不残留 close 缺失行
     if df.empty:
         raise ValueError(f"dxy 在 {start_date or '最早'}~{end_date or '最新'} 区间无数据")
-    return df.sort_values("date").reset_index(drop=True)
+    return df[_DXY_COLUMNS].sort_values("date").reset_index(drop=True), res.format_label()
 
 
-def _query_vix(start_date: str | None, end_date: str | None) -> pd.DataFrame:
+def _query_vix_cboe(start_date: str | None, end_date: str | None) -> pd.DataFrame:
     """CBOE 官方 VIX 指数日线(1990-01 起):CSV 直连,输出 date/open/high/low/close 升序。"""
     text = _http_get_text(_CBOE_VIX_URL)
     df = pd.read_csv(io.StringIO(text))
@@ -215,11 +232,39 @@ def _query_vix(start_date: str | None, end_date: str | None) -> pd.DataFrame:
     df = df.rename(columns=_CBOE_VIX_COLUMNS)[list(_CBOE_VIX_COLUMNS.values())]
     # CBOE 日期为 US 风格 M/D/YYYY:显式按月前置解析,格式漂移时立即报错而非静默错位
     df["date"] = pd.to_datetime(df["date"], format="%m/%d/%Y").dt.strftime("%Y-%m-%d")
-    df = filter_by_date(df, start_date, end_date)
+    return map_direct(df, "global_index_daily", start_date=start_date, end_date=end_date)
+
+
+def _query_vix(start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
+    """VIX 指数日线:CBOE 首选,Yahoo ^VIX 回退,统一输出 date/open/high/low/close 升序。"""
+    candidates = [
+        SourceCandidate(
+            vendor="cboe",
+            region="overseas",
+            fetcher=lambda: _query_vix_cboe(start_date, end_date),
+        ),
+        SourceCandidate(
+            vendor="yahoo",
+            region="overseas",
+            fetcher=lambda: map_direct(
+                fetch_yahoo_daily("^VIX", start_date, end_date, _DXY_COLUMNS),
+                "global_index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+    ]
+    try:
+        res = get_router().fetch("vix", candidates)
+    except ValueError as e:
+        raise ValueError(
+            f"{e}。该源在当前网络不可达,请检查网络/代理后重试"
+        ) from (e.__cause__ or e)
+    df = filter_by_date(res.df, start_date, end_date)
     df = df.dropna(subset=["close"])  # 与 fed_rate/dxy 一致:输出不残留 close 缺失行
     if df.empty:
         raise ValueError(f"vix 在 {start_date or '最早'}~{end_date or '最新'} 区间无数据")
-    return df.sort_values("date").reset_index(drop=True)
+    return df[_DXY_COLUMNS].sort_values("date").reset_index(drop=True), res.format_label()
 
 
 def query_global_rates(
@@ -239,15 +284,16 @@ def query_global_rates(
     if kind not in ("us_treasury", "fed_rate", "dxy", "vix"):
         raise ValueError(f"Unsupported global_rates kind: {kind}, use 'us_treasury', 'fed_rate', 'dxy' or 'vix'")
     check_kind_params(kind, ("tenure", tenure, "us_treasury"))
+    source_label: str | None = None
     if kind == "us_treasury":
         df = _query_us_treasury(tenure, start_date, end_date)
     elif kind == "fed_rate":
         df = _query_fed_rate(start_date, end_date)
     elif kind == "dxy":
-        df = _query_dxy(start_date, end_date)
+        df, source_label = _query_dxy(start_date, end_date)
     else:
-        df = _query_vix(start_date, end_date)
+        df, source_label = _query_vix(start_date, end_date)
 
     if df.empty:
         raise ValueError(f"No data returned for global_rates kind={kind}")
-    return format_csv_output(df, file_path)
+    return format_csv_output(df, file_path, source_label=source_label)

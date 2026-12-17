@@ -1,0 +1,31 @@
+# 沪深 A 股个券交易状态可信证据快照（上市日 + 停复牌区间）
+# 仅收录有交易所官方公告依据的记录；未收录标的按“未核实个券交易状态”保守拒收，
+# 绝不从首条行情、零成交量或多源同缺反推上市日或停牌。
+# 加载与更新优先级：
+#   1. 环境变量 LOCAL_DATASOURCE_SECURITY_STATUS_FILE（指向自定义 YAML 快照）
+#   2. config.yaml 中 routing.security_status_file
+#   3. 包内置 src/local_datasource/assets/security_status.yaml（并兼容旧 LOCAL_DATASOURCE_LISTING_DATES_FILE / assets/listing_dates.yaml）
+a:
+  sh688256:
+    name: 寒武纪
+    listing_date: "2020-07-20"
+    source: "SSE c_20200717_78749873"
+    suspensions: []
+  sh688827:
+    name: 钶锐锶
+    listing_date: "2026-11-10"
+    source: "SSE c_20261109_10837163"
+    suspensions: []
+  sz000016:
+    name: 深康佳A
+    listing_date: "1992-03-27"
+    source: "SZSE 2026-08-28 40298817-406f-49c8-a366-4fcba5c54d62"
+    suspensions:
+      - start: "2026-08-24"
+        end: "2026-08-27"
+        source: "SZSE 2026-08-28 40298817-406f-49c8-a366-4fcba5c54d62"
+  sh600519:
+    name: 贵州茅台
+    listing_date: "2001-08-27"
+    source: "SSE 600519 上市公告"
+    suspensions: []

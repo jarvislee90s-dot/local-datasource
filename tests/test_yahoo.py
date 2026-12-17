@@ -12,6 +12,7 @@ import pytest
 
 from local_datasource.providers import yahoo as yh
 from local_datasource.providers.common import CoverageError
+from local_datasource.providers.router import get_router
 from local_datasource.providers.yahoo import query_yfinance
 
 
@@ -358,3 +359,213 @@ def test_invalid_interval_raises(monkeypatch, tmp_path):
     _forbid_akshare(monkeypatch)
     with pytest.raises(ValueError, match="Unsupported interval"):
         query_yfinance("AAPL", file_path=str(tmp_path / "bad.csv"), interval="2m")  # type: ignore[arg-type]
+
+
+# ---------- 多源路由与故障切换 ----------
+
+def test_query_yfinance_daily_auto_falls_back_from_sina_to_yahoo(monkeypatch, tmp_path):
+    """use_yfinance=False 时，新浪/东财/腾讯全抛 ConnectionError，回退至 yahoo。"""
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("upstream down")
+
+    monkeypatch.setattr(yh, "_query_akshare", _fail)
+    monkeypatch.setattr(yh, "_query_eastmoney_us", _fail)
+    monkeypatch.setattr(yh, "_query_tencent_us", _fail)
+    monkeypatch.setattr(
+        yh,
+        "_query_yfinance",
+        lambda *a, **k: pd.DataFrame({
+            "date": [_today(-1), _today()],
+            "Open": [100.0, 101.0],
+            "High": [102.0, 103.0],
+            "Low": [99.0, 100.0],
+            "Close": [101.0, 102.0],
+            "Volume": [1000, 1100],
+        }),
+    )
+
+    path, summary = query_yfinance("AAPL", file_path=str(tmp_path / "fb_yh.csv"), use_yfinance=False)
+    assert os.path.exists(path)
+    assert "Source: yahoo (fallback)" in summary
+
+
+def test_query_yfinance_use_yfinance_true_falls_back_to_stooq_on_rate_limit(monkeypatch, tmp_path):
+    """use_yfinance=True 时，_query_yfinance 触发 429 限流，回退至 stooq。"""
+    get_router().reset()
+
+    def _rate_limit(*args, **kwargs):
+        raise ConnectionError("429 Too Many Requests")
+
+    monkeypatch.setattr(yh, "_query_yfinance", _rate_limit)
+    monkeypatch.setattr(
+        yh,
+        "fetch_stooq_daily",
+        lambda *a, **k: pd.DataFrame({
+            "date": [_today(-1), _today()],
+            "open": [100.0, 101.0],
+            "high": [102.0, 103.0],
+            "low": [99.0, 100.0],
+            "close": [101.0, 102.0],
+            "volume": [1000, 1100],
+        }),
+    )
+
+    path, summary = query_yfinance("AAPL", file_path=str(tmp_path / "fb_stooq.csv"), use_yfinance=True)
+    assert os.path.exists(path)
+    assert "Source: stooq (fallback)" in summary
+
+
+@pytest.mark.parametrize("ticker", ["^GSPC", "EURUSD=X"])
+def test_query_yfinance_foreign_ticker_falls_back_to_stooq(monkeypatch, tmp_path, ticker):
+    """外盘指数/外汇在 _query_yfinance 失败时可回退至 Stooq。"""
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("yfinance unavailable")
+
+    monkeypatch.setattr(yh, "_query_yfinance", _fail)
+    monkeypatch.setattr(
+        yh,
+        "fetch_stooq_daily",
+        lambda *a, **k: pd.DataFrame({
+            "date": [_today(-1), _today()],
+            "open": [1.08, 1.09],
+            "high": [1.10, 1.11],
+            "low": [1.07, 1.08],
+            "close": [1.09, 1.10],
+            "volume": [0, 0],
+        }),
+    )
+
+    path, summary = query_yfinance(ticker, file_path=str(tmp_path / "foreign.csv"))
+    assert os.path.exists(path)
+    assert "Source: stooq (fallback)" in summary
+
+
+# ---------- P2 回归测试 ----------
+
+def test_yahoo_minute_old_explicit_dates_zero_upstream_calls(monkeypatch, tmp_path):
+    """显式传入过旧分钟起止日期时，应在调用 yf.download 前直接抛 CoverageError（0 次上游调用）。"""
+    monkeypatch.setattr(yh.yf, "download", _must_not_call)
+    with pytest.raises(CoverageError) as exc_info:
+        query_yfinance(
+            "AAPL",
+            file_path=str(tmp_path / "old_explicit.csv"),
+            interval="5m",
+            start_date=_today(-90),
+            end_date=_today(),
+        )
+    msg = str(exc_info.value)
+    assert "Yahoo Finance" in msg
+    assert "免费深度" in msg
+    assert "补数" in msg
+
+
+def test_yahoo_minute_1h_1y_period_blocked_by_span_guard_zero_calls(monkeypatch, tmp_path):
+    """1h + period='1y' 未传日期时，应被高频前置护栏拦截且 0 次上游调用。"""
+    monkeypatch.setattr(yh.yf, "download", _must_not_call)
+    with pytest.raises(ValueError, match="高频前置护栏"):
+        query_yfinance(
+            "AAPL",
+            file_path=str(tmp_path / "h1_1y.csv"),
+            interval="1h",
+            period="1y",
+        )
+
+
+def test_eastmoney_us_sends_market_prefixed_secid(monkeypatch, tmp_path):
+    """东财美股备源应传带市场前缀的 secid（如 105.AAPL / 106.IBM），而非裸 AAPL。"""
+    get_router().reset()
+    called_symbols = []
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("upstream down")
+
+    def fake_em_us(symbol, period, start_date, end_date, adjust):
+        called_symbols.append(symbol)
+        if symbol == "106.IBM":
+            return pd.DataFrame({
+                "日期": [_today(-1), _today()],
+                "开盘": [200.0, 201.0],
+                "最高": [202.0, 203.0],
+                "最低": [199.0, 200.0],
+                "收盘": [201.0, 202.0],
+                "成交量": [1000, 1100],
+                "换手率": [0.5, 0.6],
+            })
+        return pd.DataFrame()
+
+    monkeypatch.setattr(yh, "_query_akshare", _fail)
+    monkeypatch.setattr(yh.ak, "stock_us_hist_em", fake_em_us, raising=False)
+
+    path, summary = query_yfinance("IBM", file_path=str(tmp_path / "em_us.csv"), use_yfinance=False)
+    assert called_symbols == ["105.IBM", "106.IBM"]
+    assert all("." in s for s in called_symbols)
+    assert "Source: eastmoney (fallback)" in summary
+    df = pd.read_csv(path)
+    assert df["turnover"].iloc[0] == pytest.approx(0.005)
+
+
+def test_akshare_empty_data_switches_without_cooling_sina(monkeypatch, tmp_path):
+    """美股冷门代码在 _query_akshare 返回空表切源后，不得导致 sina 进入冷却。"""
+    get_router().reset()
+
+    monkeypatch.setattr(
+        yh.ak,
+        "stock_us_hist_sina",
+        lambda symbol: pd.DataFrame({"date": []}),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        yh,
+        "_query_eastmoney_us",
+        lambda ticker, start_date, end_date: pd.DataFrame({
+            "date": [_today(-1), _today()],
+            "open": [10.0, 10.5],
+            "high": [11.0, 11.2],
+            "low": [9.8, 10.2],
+            "close": [10.5, 11.0],
+            "volume": [100, 200],
+        }),
+    )
+
+    path, summary = query_yfinance("OBSCURE", file_path=str(tmp_path / "obscure.csv"), use_yfinance=False)
+    assert os.path.exists(path)
+    assert "Source: eastmoney (fallback)" in summary
+    assert get_router().is_in_cooldown("sina") is False
+
+
+def test_query_yfinance_daily_swallowed_rate_limit_triggers_yahoo_cooldown(monkeypatch, tmp_path):
+    """日线路由路径中 _query_yfinance 遇到 shared._ERRORS 限流时抛 UpstreamRateLimitError 并冷却 yahoo。"""
+    from yfinance import shared
+
+    get_router().reset()
+    errors_dict: dict[str, str] = {}
+    monkeypatch.setattr(shared, "_ERRORS", errors_dict, raising=False)
+
+    def fake_download_rate_limited(ticker, **kwargs):
+        errors_dict[ticker] = "YFRateLimitError('Too Many Requests')"
+        return pd.DataFrame()
+
+    monkeypatch.setattr(yh.yf, "download", fake_download_rate_limited)
+    monkeypatch.setattr(
+        yh,
+        "fetch_stooq_daily",
+        lambda *a, **k: pd.DataFrame({
+            "date": [_today(-1), _today()],
+            "open": [100.0, 101.0],
+            "high": [102.0, 103.0],
+            "low": [99.0, 100.0],
+            "close": [101.0, 102.0],
+            "volume": [1000, 1100],
+        }),
+    )
+
+    path, summary = query_yfinance("AAPL", file_path=str(tmp_path / "rl.csv"), use_yfinance=True)
+    assert os.path.exists(path)
+    assert "Source: stooq (fallback)" in summary
+    assert get_router().is_in_cooldown("yahoo") is True
+
+

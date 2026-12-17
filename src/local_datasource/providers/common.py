@@ -6,11 +6,105 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Callable, Literal
 
 import akshare as ak
+import numpy as np
 import pandas as pd
 import yfinance as yf
+
+from local_datasource.config import load_config
+
+
+class EmptySourceError(ValueError):
+    """单标空表：触发切源，但不冷却厂商。"""
+
+
+class UpstreamRateLimitError(ValueError):
+    """上游限流或网络硬故障（如被 yfinance 内部吞掉并写入 shared._ERRORS 的 429/超时）：触发切源并冷却厂商。"""
+
+
+_YF_RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
+    "ratelimit",
+    "rate limit",
+    "too many",
+    "429",
+    "403",
+    "timeout",
+    "timed out",
+    "connection",
+    "proxy",
+    "ssl",
+    "502",
+    "503",
+    "504",
+)
+
+
+def clear_yf_shared_errors(ticker: str) -> None:
+    """清理 yfinance.shared._ERRORS 中当前 ticker 的残留错误条目。"""
+    try:
+        from yfinance import shared
+    except ImportError:
+        return
+    errors = getattr(shared, "_ERRORS", None)
+    if isinstance(errors, dict):
+        errors.pop(ticker, None)
+        errors.pop(ticker.upper(), None)
+
+
+def _is_yf_rate_limit_error(err_str: str | None) -> bool:
+    if not err_str:
+        return False
+    lower = err_str.lower()
+    return any(kw in lower for kw in _YF_RATE_LIMIT_KEYWORDS)
+
+
+def download_yahoo_with_errors(ticker: str, **kwargs) -> tuple[pd.DataFrame | None, str | None]:
+    """调用 yfinance 下载单标的，同时捕获真实 SDK 的 ctx.errors 或单测 mock 的 shared._ERRORS。"""
+    import yfinance.multi as ym
+
+    if yf.download is ym.download:
+        ctx = ym._DownloadCtx()
+        df = ym._download_impl(ctx, ticker, **kwargs)
+        raw_err = ctx.errors.get(ticker.upper()) or ctx.errors.get(ticker)
+        err = str(raw_err) if raw_err else None
+        return df, err
+
+    clear_yf_shared_errors(ticker)
+    df = yf.download(ticker, **kwargs)
+    err: str | None = None
+    try:
+        from yfinance import shared
+    except ImportError:
+        shared = None
+    errors = getattr(shared, "_ERRORS", None) if shared is not None else None
+    if isinstance(errors, dict):
+        raw_err = errors.get(ticker) or errors.get(ticker.upper())
+        if raw_err:
+            err = str(raw_err)
+    return df, err
+
+
+def raise_if_yf_rate_limited(ticker: str) -> None:
+    """检查 yfinance.shared._ERRORS，若命中限流或网络故障特征则抛 UpstreamRateLimitError。"""
+    try:
+        from yfinance import shared
+    except ImportError:
+        return
+    errors = getattr(shared, "_ERRORS", None)
+    if not isinstance(errors, dict):
+        return
+    err = errors.get(ticker) or errors.get(ticker.upper())
+    if not err:
+        return
+    err_str = str(err)
+    if _is_yf_rate_limit_error(err_str):
+        raise UpstreamRateLimitError(
+            f"Yahoo Finance({ticker})限流/网络故障: {err_str}。该源在当前网络不可达,请检查网络/代理后重试"
+        )
 
 
 class CoverageError(ValueError):
@@ -20,6 +114,10 @@ class CoverageError(ValueError):
     继承 ValueError,存量 ``except ValueError`` 行为不变。
     message 固定含覆盖区间(``YYYY-MM-DD``)与"补数"指引。
     """
+
+
+class SchemaDriftError(ValueError):
+    """上游返回列漂移、缺少规范必需列或同时间槽价格冲突时抛出。"""
 
 
 def require_columns(
@@ -87,21 +185,449 @@ def require_minute_range(start_date: str | None, end_date: str | None) -> None:
         raise ValueError("period=min 需提供 start_date 与 end_date(分钟深度有限,用于覆盖校验)")
 
 
-def guard_minute_depth(df: pd.DataFrame, start_date: str, dt_col: str = "datetime", source: str = "腾讯") -> None:
-    """分钟深度守卫:请求起点早于数据实际最早时间戳时报错。
+# 上交所/深交所官方休市日历（2025-2026）
+_CN_MARKET_HOLIDAYS: frozenset[str] = frozenset({
+    # 2025 年
+    "2025-01-01",
+    "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31",
+    "2025-02-01", "2025-02-02", "2025-02-03", "2025-02-04",
+    "2025-04-04",
+    "2025-05-01", "2025-05-02", "2025-05-03", "2025-05-04", "2025-05-05",
+    "2025-06-02",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-04",
+    "2025-10-05", "2025-10-06", "2025-10-07", "2025-10-08",
+    # 2026 年（上交所 2025-12-22 公告）
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19",
+    "2026-02-20", "2026-02-21", "2026-02-22", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04",
+    "2026-10-05", "2026-10-06", "2026-10-07",
+})
 
-    空表不在此报错,由上层统一抛 No data。
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _CN_TZ: tzinfo = ZoneInfo("Asia/Shanghai")
+except Exception:  # pragma: no cover - Windows 无 tzdata 时回落 UTC+8
+    _CN_TZ = timezone(timedelta(hours=8))
+
+_CN_VERIFIED_YEARS: frozenset[int] = frozenset({2025, 2026})
+
+
+def cn_now() -> datetime:
+    """返回带 Asia/Shanghai（或 UTC+8 回落）时区的当前北京时间。"""
+    return datetime.now(_CN_TZ)
+
+
+def is_cn_trading_day(day: str | pd.Timestamp) -> bool:
+    """判断给定日期是否为 A 股交易日（非周末且不在官方休市日历内）。"""
+    ts = pd.Timestamp(day)
+    return ts.weekday() < 5 and ts.strftime("%Y-%m-%d") not in _CN_MARKET_HOLIDAYS
+
+
+@dataclass(frozen=True)
+class CnDailyExpectedPlan:
+    """A 股日线有效区间与应有已收盘交易日计划（单次请求内跨源复用）。"""
+
+    effective_start: str
+    closed_end: str
+    expected_days: tuple[str, ...]
+    listing_date: str | None = None
+    verified_trading_days: frozenset[str] = frozenset()
+    excluded_full_day_halts: frozenset[str] = frozenset()
+
+
+def build_cn_daily_expected_plan(
+    start_date: str | None,
+    end_date: str | None,
+    *,
+    listing_date: str | None = None,
+    suspended_days: set[str] | frozenset[str] | None = None,
+    verified_trading_days: set[str] | frozenset[str] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> CnDailyExpectedPlan:
+    """计算 A 股日线在 [start_date, end_date] 内的有效区间与应有已收盘交易日列表。"""
+    raw_now = (now_fn or cn_now)()
+    now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
+    today_sh = now_sh.strftime("%Y-%m-%d")
+    is_today_closed = now_sh.strftime("%H:%M:%S") >= "15:05:00"
+    yesterday_sh = (now_sh - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    norm_listing = listing_date[:10] if listing_date else None
+    excluded_halts = frozenset(
+        str(d).strip()[:10] for d in (suspended_days or ()) if str(d).strip()
+    )
+    norm_verified = frozenset(
+        str(d).strip()[:10] for d in (verified_trading_days or ()) if str(d).strip()
+    )
+    if not start_date or not end_date:
+        return CnDailyExpectedPlan(
+            effective_start=norm_listing or (start_date[:10] if start_date else ""),
+            closed_end=min(end_date[:10], today_sh if is_today_closed else yesterday_sh) if end_date else "",
+            expected_days=(),
+            listing_date=norm_listing,
+            verified_trading_days=norm_verified,
+            excluded_full_day_halts=excluded_halts,
+        )
+
+    effective_start = max(start_date[:10], norm_listing) if norm_listing else start_date[:10]
+    closed_end = min(end_date[:10], today_sh if is_today_closed else yesterday_sh)
+    if effective_start > closed_end:
+        expected_days: tuple[str, ...] = ()
+    else:
+        expected_days = tuple(
+            d_str
+            for d in pd.date_range(effective_start, closed_end, freq="D")
+            if d.year in _CN_VERIFIED_YEARS
+            and is_cn_trading_day(d)
+            and (d_str := d.strftime("%Y-%m-%d")) not in excluded_halts
+        )
+
+    return CnDailyExpectedPlan(
+        effective_start=effective_start,
+        closed_end=closed_end,
+        expected_days=expected_days,
+        listing_date=norm_listing,
+        verified_trading_days=norm_verified,
+        excluded_full_day_halts=excluded_halts,
+    )
+
+
+def guard_cn_daily_coverage(
+    df: pd.DataFrame,
+    start_date: str | None,
+    end_date: str | None,
+    *,
+    date_col: str = "date",
+    source: str = "tencent",
+    listing_date: str | None = None,
+    suspended_days: set[str] | frozenset[str] | None = None,
+    verified_trading_days: set[str] | frozenset[str] | None = None,
+    expected_plan: CnDailyExpectedPlan | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> pd.DataFrame:
+    """A 股日线已核实交易日覆盖守卫：裁掉上市前脏行与可信全日停牌脏行，并仅对已核实年份（2025-2026）校验已收盘交易日是否完整。"""
+    if df is None or df.empty or not start_date or not end_date:
+        return df
+
+    plan = expected_plan or build_cn_daily_expected_plan(
+        start_date,
+        end_date,
+        listing_date=listing_date,
+        suspended_days=suspended_days,
+        verified_trading_days=verified_trading_days,
+        now_fn=now_fn,
+    )
+
+    out = df.copy()
+    parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+    if plan.listing_date:
+        out = out[parsed_dates >= plan.listing_date].reset_index(drop=True)
+        parsed_dates = pd.to_datetime(out[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+
+    if plan.excluded_full_day_halts and not out.empty:
+        out = out[~parsed_dates.isin(plan.excluded_full_day_halts)].reset_index(drop=True)
+
+    if out.empty and not plan.expected_days:
+        raise EmptySourceError(f"日线数据(源: {source})剔除上市前/全日停牌行后无有效行情")
+
+    if not out.empty:
+        raw_dates = pd.to_datetime(out[date_col], errors="coerce")
+        if raw_dates.isna().any():
+            raise SchemaDriftError(f"日线数据(源: {source})存在无法解析的日期")
+        out[date_col] = raw_dates.dt.strftime("%Y-%m-%d")
+
+        missing_cols = [c for c in _REQUIRED_OHLCV_COLS if c not in out.columns]
+        if missing_cols:
+            raise SchemaDriftError(f"日线数据(源: {source})缺少必需列 {missing_cols}")
+
+        bad_cols: list[str] = []
+        numeric_cols: dict[str, pd.Series] = {}
+        for c in _REQUIRED_OHLCV_COLS:
+            num = pd.to_numeric(out[c], errors="coerce")
+            if num.isna().any() or not np.isfinite(num.to_numpy(dtype=float)).all():
+                bad_cols.append(c)
+            else:
+                numeric_cols[c] = num
+        if bad_cols:
+            raise SchemaDriftError(f"日线数据(源: {source})存在无效或非有限 OHLCV 数值(列: {bad_cols})")
+        for c, num in numeric_cols.items():
+            out[c] = num
+
+        other_cols = [c for c in out.columns if c not in (date_col, *_REQUIRED_OHLCV_COLS)]
+        val_cols = [*_REQUIRED_OHLCV_COLS, *other_cols]
+        dedup_df = pd.DataFrame({date_col: out[date_col]}, index=out.index)
+        for c in val_cols:
+            if c in _REQUIRED_OHLCV_COLS:
+                dedup_df[c] = out[c]
+            else:
+                num = pd.to_numeric(out[c], errors="coerce")
+                dedup_df[c] = num.where(num.notna() | out[c].isna(), out[c].astype(str))
+        keep_idx = dedup_df.drop_duplicates(subset=[date_col, *val_cols], keep="first").index
+        out = out.loc[keep_idx].copy()
+
+        dup_mask = out.duplicated(subset=[date_col], keep=False)
+        if dup_mask.any():
+            conflict_dates = sorted(out.loc[dup_mask, date_col].unique().tolist())
+            raise SchemaDriftError(f"日线数据(源: {source})存在同日行情冲突({conflict_dates[:3]})")
+
+        out = out.sort_values(date_col).reset_index(drop=True)
+
+    if not plan.expected_days:
+        return out
+
+    actual_days = set(out[date_col])
+    missing = [d for d in plan.expected_days if d not in actual_days]
+    if missing:
+        confirmed_missing = [d for d in missing if d in plan.verified_trading_days]
+        if confirmed_missing and len(confirmed_missing) == len(missing):
+            raise CoverageError(
+                f"日线数据(源: {source})已确认应有交易但缺失 {len(missing)} 个已收盘交易日"
+                f"(首个缺失: {missing[0]}), 请从 Wind/终端导出 Excel 提供补数"
+            )
+        raise CoverageError(
+            f"日线数据(源: {source})缺失 {len(missing)} 个已收盘交易日且个券交易状态未核实"
+            f"(首个缺失: {missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数"
+        )
+    return out
+
+
+def guard_minute_depth(
+    df: pd.DataFrame,
+    start_date: str,
+    dt_col: str = "datetime",
+    source: str = "腾讯",
+) -> None:
+    """分钟深度守卫（期货 / Yahoo 专用）: 校验返回数据最早时间戳是否覆盖请求起点。
+
+    - 若 start_date 到 earliest_day 之间全部为周末（周六/周日），不误报 CoverageError。
+    - 绝不把 A 股 09:30-11:30 / 13:00-15:00 时段规则套给期货夜盘或美股 Yahoo。
+    - 空表不在此报错,由上层统一抛 No data。
     """
     if df.empty:
         return
-    times = pd.to_datetime(df[dt_col])
-    earliest = times.min().strftime("%Y-%m-%d")
-    latest = times.max().strftime("%Y-%m-%d")
-    if start_date < earliest:
+    times = pd.to_datetime(df[dt_col]).dropna()
+    if times.empty:
+        return
+    earliest_ts = times.min()
+    latest_ts = times.max()
+    earliest_day = earliest_ts.strftime("%Y-%m-%d")
+    latest_day = latest_ts.strftime("%Y-%m-%d")
+    start_str = start_date[:10]
+    if start_str < earliest_day:
+        gap_days = pd.date_range(start_str, earliest_day, freq="D")[:-1]
+        if any(d.weekday() < 5 for d in gap_days):
+            raise CoverageError(
+                f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
+                f"请求起点 {start_str} 早于实际覆盖, 请从 Wind/终端导出 Excel 提供补数"
+            )
+
+
+def _parse_freq_minutes(freq: str | int) -> int:
+    s = str(freq).strip().lower()
+    if s.endswith("min"):
+        s = s[:-3]
+    elif s.endswith("m"):
+        s = s[:-1]
+    elif s.startswith("m"):
+        s = s[1:]
+    try:
+        val = int(s)
+    except ValueError as e:
+        raise ValueError(f"Unsupported minute freq: {freq}") from e
+    if val not in (1, 5, 15, 30, 60):
+        raise ValueError(f"Unsupported minute freq: {freq}")
+    return val
+
+
+def expected_cn_minute_slots(
+    start_date: str,
+    end_date: str,
+    freq: str = "1",
+    *,
+    bar_stamp: Literal["end", "start"] = "end",
+    now_fn: Callable[[], datetime] | None = None,
+    suspended_days: set[str] | None = None,
+    suspended_slots: set[str] | None = None,
+) -> list[str]:
+    """生成 A 股在 [start_date, end_date] 区间内应有的交易时间槽列表（YYYY-MM-DD HH:MM:SS）。"""
+    if bar_stamp not in ("end", "start"):
+        raise ValueError(f"Unsupported bar_stamp: {bar_stamp}")
+    freq_min = _parse_freq_minutes(freq)
+
+    raw_now = now_fn() if now_fn is not None else cn_now()
+    now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
+    today_sh = now_sh.strftime("%Y-%m-%d")
+    now_hms = now_sh.strftime("%H:%M:%S")
+
+    start_str = start_date[:10]
+    effective_end = min(end_date[:10], today_sh)
+    if start_str > effective_end:
+        return []
+
+    start_year = int(start_str[:4])
+    end_year = int(effective_end[:4])
+    unverified = [y for y in range(start_year, end_year + 1) if y not in _CN_VERIFIED_YEARS]
+    if unverified:
         raise CoverageError(
-            f"分钟数据仅覆盖 {earliest} 至 {latest}(源: {source}),"
-            f"更早区间请从 Wind/终端导出 Excel 提供补数"
+            f"A 股休市日历未核实 {unverified} 年（仅核实 {sorted(_CN_VERIFIED_YEARS)}），"
+            f"无法校验 {start_str} 至 {effective_end} 分钟覆盖完整性，请从 Wind/终端导出 Excel 提供补数"
         )
+
+    susp_days = suspended_days or set()
+    susp_slots = suspended_slots or set()
+
+    n_am = 120 // freq_min
+    n_pm = 120 // freq_min
+    am_base = pd.Timestamp("2000-01-01 09:30:00")
+    pm_base = pd.Timestamp("2000-01-01 13:00:00")
+
+    # 预先构造单日 (stamp_hms, end_hms) 模板：上午与下午分别独立生成，绝不跨午休
+    day_template: list[tuple[str, str]] = []
+    if bar_stamp == "end":
+        for k in range(1, n_am + 1):
+            t = (am_base + pd.Timedelta(minutes=k * freq_min)).strftime("%H:%M:%S")
+            day_template.append((t, t))
+        for k in range(1, n_pm + 1):
+            t = (pm_base + pd.Timedelta(minutes=k * freq_min)).strftime("%H:%M:%S")
+            day_template.append((t, t))
+    else:
+        for k in range(n_am):
+            ts_start = am_base + pd.Timedelta(minutes=k * freq_min)
+            ts_end = ts_start + pd.Timedelta(minutes=freq_min)
+            day_template.append((ts_start.strftime("%H:%M:%S"), ts_end.strftime("%H:%M:%S")))
+        for k in range(n_pm):
+            ts_start = pm_base + pd.Timedelta(minutes=k * freq_min)
+            ts_end = ts_start + pd.Timedelta(minutes=freq_min)
+            day_template.append((ts_start.strftime("%H:%M:%S"), ts_end.strftime("%H:%M:%S")))
+
+    expected: list[str] = []
+    for d in pd.date_range(start_str, effective_end, freq="D"):
+        d_str = d.strftime("%Y-%m-%d")
+        if not is_cn_trading_day(d) or d_str in susp_days:
+            continue
+        is_today = d_str == today_sh
+        for stamp_hms, end_hms in day_template:
+            if is_today and end_hms > now_hms:
+                continue
+            slot = f"{d_str} {stamp_hms}"
+            if slot in susp_slots:
+                continue
+            expected.append(slot)
+    return expected
+
+
+_REQUIRED_OHLCV_COLS: tuple[str, ...] = ("open", "high", "low", "close", "volume")
+
+
+def guard_cn_minute_slots(
+    df: pd.DataFrame | None,
+    start_date: str,
+    end_date: str,
+    freq: str = "1",
+    *,
+    dt_col: str = "datetime",
+    source: str = "新浪",
+    bar_stamp: Literal["end", "start"] = "end",
+    now_fn: Callable[[], datetime] | None = None,
+    suspended_days: set[str] | None = None,
+    suspended_slots: set[str] | None = None,
+) -> pd.DataFrame:
+    """A 股分钟时间槽守卫：清洗、去重、冲突拒绝并按应有交易时间槽集合精确校验覆盖完整性。
+
+    返回经过校验与清洗的 DataFrame（调用方必须仅使用该返回值落盘）：
+    - 空表直接返回空表，交由上层抛 No data。
+    - 仅保留请求范围内已完成的合法时间槽，剔除未来/午休/范围外 bar。
+    - 完全相同的重复行去重保留 1 根；同时间槽 OHLCV 冲突立即抛 SchemaDriftError。
+    - 缺失应有交易时间槽抛 CoverageError。
+    """
+    if df is None or df.empty:
+        return df if df is not None else pd.DataFrame()
+
+    expected = expected_cn_minute_slots(
+        start_date,
+        end_date,
+        freq=freq,
+        bar_stamp=bar_stamp,
+        now_fn=now_fn,
+        suspended_days=suspended_days,
+        suspended_slots=suspended_slots,
+    )
+
+    out = df.copy()
+    raw_times = pd.to_datetime(out[dt_col], errors="coerce")
+    valid_mask = raw_times.notna()
+    out = out.loc[valid_mask].copy()
+    times = raw_times.loc[valid_mask]
+    out[dt_col] = times.dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    if not expected:
+        return out.iloc[0:0]
+
+    expected_set = set(expected)
+    out = out[out[dt_col].isin(expected_set)].copy()
+
+    missing_cols = [c for c in _REQUIRED_OHLCV_COLS if c not in out.columns]
+    if missing_cols:
+        raise SchemaDriftError(f"{source} 分钟数据缺少必需列 {missing_cols}")
+
+    if not out.empty:
+        bad_cols: list[str] = []
+        numeric_cols: dict[str, pd.Series] = {}
+        for c in _REQUIRED_OHLCV_COLS:
+            num = pd.to_numeric(out[c], errors="coerce")
+            if num.isna().any() or not np.isfinite(num.to_numpy(dtype=float)).all():
+                bad_cols.append(c)
+            else:
+                numeric_cols[c] = num
+        if bad_cols:
+            raise SchemaDriftError(f"{source} 分钟数据存在无效或非有限 OHLCV 数值(列: {bad_cols})")
+        for c, num in numeric_cols.items():
+            out[c] = num
+
+    val_cols = [c for c in (*_REQUIRED_OHLCV_COLS, "amount") if c in out.columns]
+    if val_cols and not out.empty:
+        dedup_df = pd.DataFrame({dt_col: out[dt_col]}, index=out.index)
+        for c in val_cols:
+            if c in _REQUIRED_OHLCV_COLS:
+                dedup_df[c] = out[c]
+            else:
+                num = pd.to_numeric(out[c], errors="coerce")
+                dedup_df[c] = num.where(num.notna() | out[c].isna(), out[c].astype(str))
+        keep_idx = dedup_df.drop_duplicates(subset=[dt_col, *val_cols], keep="first").index
+        out = out.loc[keep_idx].copy()
+    else:
+        out = out.drop_duplicates(subset=[dt_col], keep="first").copy()
+
+    dup_mask = out.duplicated(subset=[dt_col], keep=False)
+    if dup_mask.any():
+        conflict_slots = sorted(out.loc[dup_mask, dt_col].unique().tolist())
+        raise SchemaDriftError(f"{source} 分钟数据存在同时间槽价格冲突({conflict_slots[:3]})")
+
+    actual = set(out[dt_col])
+    missing = [s for s in expected if s not in actual]
+    if missing:
+        if not out.empty:
+            earliest_day = out[dt_col].min()[:10]
+            latest_day = out[dt_col].max()[:10]
+        elif not times.empty:
+            earliest_day = times.min().strftime("%Y-%m-%d")
+            latest_day = times.max().strftime("%Y-%m-%d")
+        else:
+            earliest_day = "N/A"
+            latest_day = "N/A"
+        raise CoverageError(
+            f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
+            f"缺失 {len(missing)} 个交易时间槽(首个缺失: {missing[0]}), "
+            f"请从 Wind/终端导出 Excel 提供补数"
+        )
+
+    return out.sort_values(dt_col).reset_index(drop=True)
 
 
 def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
@@ -113,15 +639,32 @@ def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
     return datetime.strptime(date_str, "%Y-%m-%d").strftime("%Y%m%d")
 
 
-def fetch_tencent_minute(symbol: str, freq: str, start_date: str, end_date: str) -> pd.DataFrame:
-    """新浪分钟通用路径(个股/指数/ETF 共用):拉取→列名归一→守卫→区间过滤。
+def fetch_tencent_minute(
+    symbol: str,
+    freq: str,
+    start_date: str,
+    end_date: str,
+    *,
+    now_fn: Callable[[], datetime] | None = None,
+    suspended_days: set[str] | None = None,
+) -> pd.DataFrame:
+    """新浪分钟通用路径(个股/指数/ETF 共用):拉取→列名归一→守卫清洗。
 
-    返回 DataFrame 含 ``datetime`` 列;过滤后为空时抛 ValueError。
+    返回经过校验与清洗的 DataFrame 含 ``datetime`` 列;为空时抛 ValueError。
     """
     df = ak.stock_zh_a_hist_min_sina(symbol=symbol, period=freq, adjust="")
     df = df.rename(columns={"day": "datetime"})
-    guard_minute_depth(df, start_date, source="新浪")
-    df = filter_by_datetime(df, start_date, end_date)
+    df = guard_cn_minute_slots(
+        df,
+        start_date,
+        end_date,
+        freq=freq,
+        dt_col="datetime",
+        source="新浪",
+        bar_stamp="end",
+        now_fn=now_fn,
+        suspended_days=suspended_days,
+    )
     if df.empty:
         raise ValueError(f"No minute data for {symbol} between {start_date} and {end_date}")
     return df
@@ -132,6 +675,7 @@ def fetch_yahoo_daily(
     start_date: str | None,
     end_date: str | None,
     columns: list[str],
+    auto_adjust: bool = False,
 ) -> pd.DataFrame:
     """Yahoo Finance 日线通用路径(美元指数回退源/离岸与交叉盘共用)。
 
@@ -140,20 +684,27 @@ def fetch_yahoo_daily(
     Yahoo 异常,以及被拒/限流时 yfinance 不抛异常而返回空表的情形,
     统一报含"不可达"的网络指引并保留异常链。
     """
-    kwargs: dict = {"progress": False}
+    kwargs: dict = {"progress": False, "auto_adjust": auto_adjust}
+    timeout = float(load_config().routing.timeout_seconds)
+    if timeout > 0:
+        kwargs["timeout"] = timeout
     if start_date and end_date:
         kwargs["start"] = start_date
         kwargs["end"] = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     else:
         kwargs["period"] = "max"
     try:
-        df = yf.download(ticker, **kwargs)
+        df, err = download_yahoo_with_errors(ticker, **kwargs)
     except Exception as e:  # noqa: BLE001 - Yahoo 限流/断网时异常类型不定,统一报网络指引
         raise ValueError(
             f"Yahoo Finance({ticker})请求失败: {e}。该源在当前网络不可达,请检查网络/代理后重试"
         ) from e
     if df is None or df.empty:
-        raise ValueError(
+        if _is_yf_rate_limit_error(err):
+            raise UpstreamRateLimitError(
+                f"Yahoo Finance({ticker})限流/网络故障: {err}。该源在当前网络不可达,请检查网络/代理后重试"
+            )
+        raise EmptySourceError(
             f"Yahoo Finance({ticker})返回空数据。该源在当前网络不可达(或代码无数据),"
             f"请检查网络/代理后重试"
         )
