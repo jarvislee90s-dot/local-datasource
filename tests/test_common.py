@@ -533,3 +533,86 @@ def test_guard_cn_minute_slots_writes_cleaned_float_and_allows_zero_vol_and_nan_
         df_bad.loc[0, "close"] = bad_val
         with pytest.raises(SchemaDriftError, match="无效或非有限 OHLCV"):
             guard_cn_minute_slots(df_bad, day, day, freq="5", source="测试源")
+
+
+def test_guard_cn_daily_coverage_core_and_unverified_years():
+    """guard_cn_daily_coverage：已核实年份缺日抛 CoverageError、停牌豁免、盘中不强求今日、未核实年份不拿工作日冒充交易日。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import CoverageError, guard_cn_daily_coverage
+
+    cn_tz = timezone(timedelta(hours=8))
+    after_close_now = lambda: real_datetime(2026, 12, 9, 15, 10, 0, tzinfo=cn_tz)
+    intraday_now = lambda: real_datetime(2026, 12, 9, 14, 30, 0, tzinfo=cn_tz)
+
+    def _daily_df(dates: list[str]) -> pd.DataFrame:
+        n = len(dates)
+        return pd.DataFrame({
+            "date": dates,
+            "open": [10.0] * n,
+            "high": [10.5] * n,
+            "low": [9.5] * n,
+            "close": [10.2] * n,
+            "volume": [1000.0] * n,
+        })
+
+    # 1) 2026-12-07 ~ 2026-12-09 全齐通过
+    df_full = _daily_df(["2026-12-07", "2026-12-08", "2026-12-09"])
+    out = guard_cn_daily_coverage(
+        df_full, "2026-12-07", "2026-12-09", source="tencent", now_fn=after_close_now,
+    )
+    assert len(out) == 3
+
+    # 2) 缺 2026-12-08 抛 CoverageError，消息含源、缺失数、首个缺失日和补数指引
+    df_missing_mid = _daily_df(["2026-12-07", "2026-12-09"])
+    with pytest.raises(CoverageError, match=r"tencent.*缺失 1 个已收盘交易日\(首个缺失: 2026-12-08\).*补数"):
+        guard_cn_daily_coverage(
+            df_missing_mid, "2026-12-07", "2026-12-09", source="tencent", now_fn=after_close_now,
+        )
+
+    # 3) 停牌独立证据豁免通过
+    out_susp = guard_cn_daily_coverage(
+        df_missing_mid,
+        "2026-12-07",
+        "2026-12-09",
+        source="tencent",
+        suspended_days={"2026-12-08"},
+        now_fn=after_close_now,
+    )
+    assert len(out_susp) == 2
+
+    # 4) 盘中 14:30 (< 15:05) 不强求今日已收盘；仅提供 7、8 日即可通过
+    df_intraday = _daily_df(["2026-12-07", "2026-12-08"])
+    out_intraday = guard_cn_daily_coverage(
+        df_intraday, "2026-12-07", "2026-12-09", source="tencent", now_fn=intraday_now,
+    )
+    assert len(out_intraday) == 2
+
+    # 5) 收盘后 15:10 (>= 15:05) 缺今日 2026-12-09 则抛 CoverageError
+    with pytest.raises(CoverageError, match="2026-12-09"):
+        guard_cn_daily_coverage(
+            df_intraday, "2026-12-07", "2026-12-09", source="tencent", now_fn=after_close_now,
+        )
+
+    # 6) 未核实年份(如 2022)绝不拿工作日冒充交易日
+    df_2022 = _daily_df(["2022-01-04"])
+    out_2022 = guard_cn_daily_coverage(
+        df_2022, "2022-01-03", "2022-01-07", source="tencent", now_fn=after_close_now,
+    )
+    assert len(out_2022) == 1
+
+    # 7) 上市日期裁剪：listing_date="2026-12-08" 时不要求 2026-12-07
+    df_ipo = _daily_df(["2026-12-08", "2026-12-09"])
+    out_ipo = guard_cn_daily_coverage(
+        df_ipo,
+        "2026-12-07",
+        "2026-12-09",
+        source="tencent",
+        listing_date="2026-12-08",
+        now_fn=after_close_now,
+    )
+    assert len(out_ipo) == 2
+
+    # 8) 空表或缺少 start/end 直接返回 df
+    empty_df = pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+    assert guard_cn_daily_coverage(empty_df, "2026-12-07", "2026-12-09").empty
+    assert len(guard_cn_daily_coverage(df_missing_mid, None, "2026-12-09")) == 2

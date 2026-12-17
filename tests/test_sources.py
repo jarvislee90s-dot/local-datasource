@@ -43,7 +43,7 @@ def test_fetch_tencent_http_daily_qfq_and_fallback(monkeypatch):
 
     monkeypatch.setattr(sources.requests, "get", fake_get)
 
-    df = sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="qfq")
+    df = sources.fetch_tencent_http_daily("sh600519", "2026-01-05", "2026-01-06", adjust="qfq")
 
     assert list(df.columns) == ["date", "open", "close", "high", "low", "volume"]
     assert len(df) == 2
@@ -68,10 +68,10 @@ def test_fetch_tencent_http_daily_qfq_and_fallback(monkeypatch):
     }
     monkeypatch.setattr(sources.requests, "get", lambda *a, **kw: _make_response(json_data=payload_day))
     with pytest.raises(EmptySourceError, match="qfqday"):
-        sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="qfq")
+        sources.fetch_tencent_http_daily("sh600519", "2026-01-05", "2026-01-05", adjust="qfq")
 
     # adjust="none" reads "day" normally
-    df_none = sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="none")
+    df_none = sources.fetch_tencent_http_daily("sh600519", "2026-01-05", "2026-01-05", adjust="none")
     assert list(df_none.columns) == ["date", "open", "close", "high", "low", "volume"]
     assert len(df_none) == 1
     assert df_none.iloc[0]["volume"] == 10000.0
@@ -360,6 +360,7 @@ def test_sources_requests_get_uses_configured_timeout(monkeypatch):
 
 def test_fetch_tencent_http_daily_5y_paginates_by_2y_windows(monkeypatch):
     """5 年长区间按 2 年窗口分段拉取并合并，无 640 条截断。"""
+    from local_datasource.providers import common
     from local_datasource.providers.router import EmptySourceError
 
     calls: list[str] = []
@@ -371,17 +372,28 @@ def test_fetch_tencent_http_daily_5y_paginates_by_2y_windows(monkeypatch):
             for d in dates
         ]
 
+    def _gen_verified_rows(start_dt: str, end_dt: str) -> list[list[str]]:
+        return [
+            [d.strftime("%Y-%m-%d"), "100.0", "101.0", "102.0", "99.0", "1000"]
+            for d in pd.date_range(start_dt, end_dt, freq="D")
+            if common.is_cn_trading_day(d)
+        ]
+
+    rows_2022_2023 = _gen_rows("2022-01-04", 490)
+    rows_2024_2025 = _gen_rows("2024-01-02", 240) + _gen_verified_rows("2025-01-01", "2025-12-31")
+    rows_2026 = _gen_verified_rows("2026-01-01", "2026-12-15")
+
     def fake_get(url, params=None, headers=None, timeout=None):
         param = (params or {}).get("param", "")
         calls.append(param)
         parts = param.split(",")
         seg_start = parts[2]
         if seg_start == "2022-01-01":
-            rows = _gen_rows("2022-01-04", 490)
+            rows = rows_2022_2023
         elif seg_start == "2024-01-01":
-            rows = _gen_rows("2024-01-02", 490)
+            rows = rows_2024_2025
         elif seg_start == "2026-01-01":
-            rows = _gen_rows("2026-01-05", 220)
+            rows = rows_2026
         else:
             rows = []
         return _make_response(json_data={"code": 0, "data": {"sh600519": {"qfqday": rows}}})
@@ -394,7 +406,7 @@ def test_fetch_tencent_http_daily_5y_paginates_by_2y_windows(monkeypatch):
     assert calls[0] == "sh600519,day,2022-01-01,2023-12-31,640,qfq"
     assert calls[1] == "sh600519,day,2024-01-01,2025-12-31,640,qfq"
     assert calls[2] == "sh600519,day,2026-01-01,2026-12-15,640,qfq"
-    assert len(df) == 1200
+    assert len(df) == len(rows_2022_2023) + len(rows_2024_2025) + len(rows_2026)
     assert df["date"].iloc[0].startswith("2022-")
     assert df["date"].is_monotonic_increasing
 

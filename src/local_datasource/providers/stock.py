@@ -20,6 +20,7 @@ from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
     fetch_tencent_minute,
     fetch_yahoo_daily,
+    guard_cn_daily_coverage,
     guard_cn_minute_slots,
     require_minute_range,
     validate_period,
@@ -282,6 +283,7 @@ def _query_stock_a_daily(
     end_fmt: str,
     adjust: str,
     listing_date: str | None = None,
+    suspended_days: set[str] | None = None,
 ) -> list[SourceCandidate]:
     symbol = _normalize_a_code(ticker)
     digits = _a_digits(symbol)
@@ -298,6 +300,7 @@ def _query_stock_a_daily(
                 end_date=end_date,
                 adjust=adjust,
                 listing_date=listing_date,
+                suspended_days=suspended_days,
             ),
             "stock_daily",
             transforms=[scale_volume_lots_to_shares],
@@ -364,7 +367,33 @@ def _query_stock_a_daily(
             ),
         ),
     ]
-    return [c for c in candidates if c is not None]
+    active = [c for c in candidates if c is not None]
+    if not symbol.startswith(("sh", "sz")):
+        return active
+
+    def _wrap_cn_daily_guard(cand: SourceCandidate) -> SourceCandidate:
+        orig_fetcher = cand.fetcher
+        vendor = cand.vendor
+
+        def _guarded() -> pd.DataFrame:
+            df = orig_fetcher()
+            return guard_cn_daily_coverage(
+                df,
+                start_date=start_date,
+                end_date=end_date,
+                source=vendor,
+                listing_date=listing_date,
+                suspended_days=suspended_days,
+            )
+
+        return SourceCandidate(
+            vendor=cand.vendor,
+            region=cand.region,
+            fetcher=_guarded,
+            note=cand.note,
+        )
+
+    return [_wrap_cn_daily_guard(c) for c in active]
 
 
 def _query_stock_hk_daily(
@@ -538,7 +567,14 @@ def query_stock(
 
     if market == "a":
         candidates = _query_stock_a_daily(
-            ticker, start_date, end_date, start_fmt, end_fmt, adjust, listing_date=effective_listing
+            ticker,
+            start_date,
+            end_date,
+            start_fmt,
+            end_fmt,
+            adjust,
+            listing_date=effective_listing,
+            suspended_days=suspended_days,
         )
     elif market == "hk":
         candidates = _query_stock_hk_daily(

@@ -229,6 +229,53 @@ def is_cn_trading_day(day: str | pd.Timestamp) -> bool:
     return ts.weekday() < 5 and ts.strftime("%Y-%m-%d") not in _CN_MARKET_HOLIDAYS
 
 
+def guard_cn_daily_coverage(
+    df: pd.DataFrame,
+    start_date: str | None,
+    end_date: str | None,
+    *,
+    date_col: str = "date",
+    source: str = "tencent",
+    listing_date: str | None = None,
+    suspended_days: set[str] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> pd.DataFrame:
+    """A 股日线已核实交易日覆盖守卫：仅对已核实年份（2025-2026）校验已收盘交易日是否完整。"""
+    if df is None or df.empty or not start_date or not end_date:
+        return df
+
+    raw_now = (now_fn or cn_now)()
+    now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
+    today_sh = now_sh.strftime("%Y-%m-%d")
+    is_today_closed = now_sh.strftime("%H:%M:%S") >= "15:05:00"
+    yesterday_sh = (now_sh - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    effective_start = max(start_date[:10], listing_date[:10]) if listing_date else start_date[:10]
+    closed_end = min(end_date[:10], today_sh if is_today_closed else yesterday_sh)
+    if effective_start > closed_end:
+        return df
+
+    susp = suspended_days or set()
+    expected_days = [
+        d_str
+        for d in pd.date_range(effective_start, closed_end, freq="D")
+        if d.year in _CN_VERIFIED_YEARS
+        and is_cn_trading_day(d)
+        and (d_str := d.strftime("%Y-%m-%d")) not in susp
+    ]
+    if not expected_days:
+        return df
+
+    actual_days = set(pd.to_datetime(df[date_col], errors="coerce").dropna().dt.strftime("%Y-%m-%d"))
+    missing = [d for d in expected_days if d not in actual_days]
+    if missing:
+        raise CoverageError(
+            f"日线数据(源: {source})缺失 {len(missing)} 个已收盘交易日(首个缺失: {missing[0]}), "
+            f"请从 Wind/终端导出 Excel 提供补数"
+        )
+    return df
+
+
 def guard_minute_depth(
     df: pd.DataFrame,
     start_date: str,
