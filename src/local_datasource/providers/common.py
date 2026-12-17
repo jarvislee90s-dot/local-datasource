@@ -12,6 +12,12 @@ import akshare as ak
 import pandas as pd
 import yfinance as yf
 
+from local_datasource.config import load_config
+
+
+class EmptySourceError(ValueError):
+    """单标空表：触发切源，但不冷却厂商。"""
+
 
 class CoverageError(ValueError):
     """分钟深度不足:请求区间早于数据源实际覆盖。
@@ -188,6 +194,9 @@ def fetch_yahoo_daily(
     统一报含"不可达"的网络指引并保留异常链。
     """
     kwargs: dict = {"progress": False, "auto_adjust": auto_adjust}
+    timeout = float(load_config().routing.timeout_seconds)
+    if timeout > 0:
+        kwargs["timeout"] = timeout
     if start_date and end_date:
         kwargs["start"] = start_date
         kwargs["end"] = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
@@ -200,7 +209,7 @@ def fetch_yahoo_daily(
             f"Yahoo Finance({ticker})请求失败: {e}。该源在当前网络不可达,请检查网络/代理后重试"
         ) from e
     if df is None or df.empty:
-        raise ValueError(
+        raise EmptySourceError(
             f"Yahoo Finance({ticker})返回空数据。该源在当前网络不可达(或代码无数据),"
             f"请检查网络/代理后重试"
         )

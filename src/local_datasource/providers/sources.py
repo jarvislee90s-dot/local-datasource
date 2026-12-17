@@ -5,12 +5,18 @@ import io
 import pandas as pd
 import requests
 
+from local_datasource.config import load_config
 from local_datasource.providers.common import filter_by_date
 from local_datasource.providers.router import EmptySourceError
 
 
 _HEADERS: dict[str, str] = {"User-Agent": "Mozilla/5.0"}
-_TIMEOUT: int = 15
+_TIMEOUT: float = 15.0
+
+
+def _request_timeout() -> float:
+    timeout = float(load_config().routing.timeout_seconds)
+    return timeout if timeout > 0 else _TIMEOUT
 
 _TENCENT_DAILY_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 _TENCENT_MIN_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
@@ -43,7 +49,7 @@ def fetch_tencent_http_daily(
         _TENCENT_DAILY_URL,
         params={"param": param},
         headers=_HEADERS,
-        timeout=_TIMEOUT,
+        timeout=_request_timeout(),
     )
     resp.raise_for_status()
     payload = resp.json()
@@ -91,7 +97,7 @@ def fetch_tencent_http_min(
         _TENCENT_MIN_URL,
         params={"param": param},
         headers=_HEADERS,
-        timeout=_TIMEOUT,
+        timeout=_request_timeout(),
     )
     resp.raise_for_status()
     payload = resp.json()
@@ -132,7 +138,7 @@ def fetch_sohu_http_daily(
         _SOHU_DAILY_URL,
         params=params,
         headers=_HEADERS,
-        timeout=_TIMEOUT,
+        timeout=_request_timeout(),
     )
     resp.raise_for_status()
     payload = resp.json()
@@ -175,7 +181,7 @@ def fetch_stooq_daily(
         _STOOQ_DAILY_URL,
         params=params,
         headers=_HEADERS,
-        timeout=_TIMEOUT,
+        timeout=_request_timeout(),
     )
     resp.raise_for_status()
     text = resp.text or ""
@@ -313,24 +319,32 @@ def fetch_eastmoney_us_daily(
     em_adjust = "" if adjust == "none" else adjust
 
     if "." in sym:
-        df = ak.stock_us_hist_em(
-            symbol=sym,
-            period="daily",
-            start_date=start_fmt,
-            end_date=end_fmt,
-            adjust=em_adjust,
-        )
-        return df if df is not None else pd.DataFrame()
+        try:
+            df = ak.stock_us_hist_em(
+                symbol=sym,
+                period="daily",
+                start_date=start_fmt,
+                end_date=end_fmt,
+                adjust=em_adjust,
+            )
+        except (TypeError, KeyError) as exc:
+            raise EmptySourceError(f"eastmoney 未找到美股代码 {ticker}") from exc
+        if df is None or df.empty:
+            raise EmptySourceError(f"eastmoney 未找到美股代码 {ticker}")
+        return df
 
     upper = sym.upper()
     for mkt in ("105", "106", "107"):
-        df = ak.stock_us_hist_em(
-            symbol=f"{mkt}.{upper}",
-            period="daily",
-            start_date=start_fmt,
-            end_date=end_fmt,
-            adjust=em_adjust,
-        )
+        try:
+            df = ak.stock_us_hist_em(
+                symbol=f"{mkt}.{upper}",
+                period="daily",
+                start_date=start_fmt,
+                end_date=end_fmt,
+                adjust=em_adjust,
+            )
+        except (TypeError, KeyError):
+            continue
         if df is not None and not df.empty:
             return df
-    return pd.DataFrame()
+    raise EmptySourceError(f"eastmoney 未找到美股代码 {ticker}")

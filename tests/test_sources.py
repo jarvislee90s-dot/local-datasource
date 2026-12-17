@@ -263,3 +263,96 @@ def test_fetch_baostock_min(monkeypatch):
     assert "time" not in df.columns
     assert list(df["datetime"]) == ["2026-01-05 09:35:00", "2026-01-05 09:40:00"]
     assert df.iloc[1]["close"] == 1512.0
+
+
+def test_fetch_eastmoney_us_daily_continues_to_106_when_105_raises_typeerror(monkeypatch):
+    import akshare as ak
+    from local_datasource.config import RoutingConfig
+    from local_datasource.providers.router import SourceCandidate, SourceRouter, get_router
+
+    get_router().reset()
+    called_symbols: list[str] = []
+
+    def fake_stock_us_hist_em(symbol, period="daily", start_date="", end_date="", adjust=""):
+        called_symbols.append(symbol)
+        if symbol == "105.IBM":
+            raise TypeError("'NoneType' object is not subscriptable")
+        if symbol == "106.IBM":
+            return pd.DataFrame({"日期": ["2026-01-05"], "收盘": [220.0]})
+        return pd.DataFrame()
+
+    monkeypatch.setattr(ak, "stock_us_hist_em", fake_stock_us_hist_em)
+
+    router = SourceRouter(RoutingConfig())
+    res = router.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="eastmoney",
+                region="cn",
+                fetcher=lambda: sources.fetch_eastmoney_us_daily("IBM", "2026-01-01", "2026-01-10"),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: pd.DataFrame({"date": ["2026-01-05"]})),
+        ],
+    )
+    assert called_symbols == ["105.IBM", "106.IBM"]
+    assert res.source == "eastmoney"
+    assert res.df.iloc[0]["收盘"] == 220.0
+    assert router.is_in_cooldown("eastmoney") is False
+    assert get_router().is_in_cooldown("eastmoney") is False
+
+
+def test_fetch_eastmoney_us_daily_all_markets_typeerror_raises_empty_not_hard(monkeypatch):
+    import akshare as ak
+    from local_datasource.config import RoutingConfig
+    from local_datasource.providers.router import EmptySourceError, SourceCandidate, SourceRouter
+
+    called_symbols: list[str] = []
+
+    def fake_stock_us_hist_em(symbol, period="daily", start_date="", end_date="", adjust=""):
+        called_symbols.append(symbol)
+        raise TypeError("'NoneType' object is not subscriptable")
+
+    monkeypatch.setattr(ak, "stock_us_hist_em", fake_stock_us_hist_em)
+
+    with pytest.raises(EmptySourceError, match="IBM"):
+        sources.fetch_eastmoney_us_daily("IBM", "2026-01-01", "2026-01-10")
+    assert called_symbols == ["105.IBM", "106.IBM", "107.IBM"]
+
+    router = SourceRouter(RoutingConfig())
+    res = router.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="eastmoney",
+                region="cn",
+                fetcher=lambda: sources.fetch_eastmoney_us_daily("IBM", "2026-01-01", "2026-01-10"),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: pd.DataFrame({"date": ["2026-01-05"]})),
+        ],
+    )
+    assert res.source == "stooq"
+    assert res.fallback_from == "eastmoney"
+    assert router.is_in_cooldown("eastmoney") is False
+
+
+def test_sources_requests_get_uses_configured_timeout(monkeypatch):
+    from local_datasource.config import Config, RoutingConfig
+
+    captured_timeouts: list[float] = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        captured_timeouts.append(timeout)
+        return _make_response(text="Date,Open,High,Low,Close,Volume\n2026-01-05,1,2,1,2,10\n")
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+    monkeypatch.setattr(sources, "load_config", lambda: Config(routing=RoutingConfig(timeout_seconds=7.5)), raising=False)
+
+    sources.fetch_stooq_daily("aapl.us", "2026-01-01", "2026-01-10")
+    assert captured_timeouts == [7.5]
+
+    # timeout_seconds <= 0 falls back to 15.0
+    captured_timeouts.clear()
+    monkeypatch.setattr(sources, "load_config", lambda: Config(routing=RoutingConfig(timeout_seconds=0)), raising=False)
+    sources.fetch_stooq_daily("aapl.us", "2026-01-01", "2026-01-10")
+    assert captured_timeouts == [15.0]

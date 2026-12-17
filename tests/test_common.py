@@ -197,3 +197,23 @@ def test_guard_minute_depth_same_day_truncation_and_tail_gap():
         "datetime": ["2026-12-04 15:00:00", "2026-12-07 13:05:00", "2026-12-10 09:35:00"]
     })
     guard_minute_depth(df_halt, "2026-12-07", end_date="2026-12-09")
+
+
+def test_fetch_yahoo_daily_passes_configured_timeout_and_raises_empty_source_error(monkeypatch):
+    from local_datasource.config import Config, RoutingConfig
+    from local_datasource.providers import common
+    from local_datasource.providers.router import EmptySourceError
+
+    captured = {}
+
+    def fake_download(ticker, **kwargs):
+        captured["kwargs"] = kwargs
+        return pd.DataFrame()
+
+    monkeypatch.setattr(common.yf, "download", fake_download)
+    monkeypatch.setattr(common, "load_config", lambda: Config(routing=RoutingConfig(timeout_seconds=9.5)), raising=False)
+
+    with pytest.raises(EmptySourceError, match="不可达"):
+        common.fetch_yahoo_daily("600519.SS", "2026-01-05", "2026-01-06", ["date", "close"])
+
+    assert captured["kwargs"]["timeout"] == 9.5

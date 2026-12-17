@@ -590,3 +590,84 @@ def test_router_half_open_probe_throttled_under_all_cooldown() -> None:
     )
     assert res.source == "b"
 
+
+def test_yahoo_empty_dataframe_switches_without_cooling_yahoo(monkeypatch) -> None:
+    from local_datasource.providers import common
+
+    monkeypatch.setattr(common.yf, "download", lambda *a, **kw: pd.DataFrame())
+
+    router = SourceRouter(RoutingConfig())
+    res = router.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="yahoo",
+                region="overseas",
+                fetcher=lambda: common.fetch_yahoo_daily("INVALID", "2026-01-01", "2026-01-10", ["date", "close"]),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: _sample_df("stooq")),
+        ],
+    )
+    assert res.source == "stooq"
+    assert res.fallback_from == "yahoo"
+    assert router.is_in_cooldown("yahoo") is False
+
+
+def test_router_in_flight_limit_rejects_excess_concurrent_requests() -> None:
+    import threading
+
+    clock = FakeClock(8000.0)
+    router = SourceRouter(RoutingConfig(timeout_seconds=0.05, cooldown_steps=[180]), clock=clock, max_in_flight=2)
+
+    started = threading.Event()
+    release = threading.Event()
+    slow_calls = 0
+    call_lock = threading.Lock()
+
+    def stuck_fetcher() -> pd.DataFrame:
+        nonlocal slow_calls
+        with call_lock:
+            slow_calls += 1
+            if slow_calls >= 2:
+                started.set()
+        release.wait(timeout=2.0)
+        return _sample_df("slow")
+
+    try:
+        # 第 1 次超时但未冷却（推进时钟绕过冷却，模拟并发/半开期间仍有在途慢线程）
+        router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(vendor="slow_src", region="cn", fetcher=stuck_fetcher),
+                SourceCandidate(vendor="fast_src", region="cn", fetcher=lambda: _sample_df("fast1")),
+            ],
+        )
+        clock.advance(200.0)  # 冷却到期，但第 1 个慢线程仍在途
+
+        # 第 2 次再次占用第 2 个在途配额
+        router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(vendor="slow_src", region="cn", fetcher=stuck_fetcher),
+                SourceCandidate(vendor="fast_src", region="cn", fetcher=lambda: _sample_df("fast2")),
+            ],
+        )
+        assert started.wait(timeout=1.0)
+        clock.advance(200.0)  # 冷却再次到期
+
+        # 第 3 次时已有 2 个在途请求未退出：应直接被 max_in_flight 拦截并快速切源，不再调用 stuck_fetcher
+        t0 = time.monotonic()
+        res3 = router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(vendor="slow_src", region="cn", fetcher=stuck_fetcher),
+                SourceCandidate(vendor="fast_src", region="cn", fetcher=lambda: _sample_df("fast3")),
+            ],
+        )
+        elapsed = time.monotonic() - t0
+        assert res3.source == "fast_src"
+        assert slow_calls == 2
+        assert elapsed < 0.04
+    finally:
+        release.set()
+

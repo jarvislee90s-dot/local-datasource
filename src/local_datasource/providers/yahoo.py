@@ -13,6 +13,7 @@ import akshare as ak
 import pandas as pd
 import yfinance as yf
 
+from local_datasource.config import load_config
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import CoverageError, guard_minute_depth
 from local_datasource.providers.router import EmptySourceError, SourceCandidate, get_router
@@ -182,6 +183,9 @@ def _query_yfinance(
     ``[start_date, end_date]`` 闭区间裁回，保证单日查询能拿到当天数据。
     """
     kwargs: dict = {"progress": False, "interval": interval, "prepost": prepost}
+    timeout = float(load_config().routing.timeout_seconds)
+    if timeout > 0:
+        kwargs["timeout"] = timeout
     if start_date and end_date:
         kwargs["start"] = start_date
         # yfinance 的 end 为排他区间：补一天下载，再按 [start, end] 闭区间裁回

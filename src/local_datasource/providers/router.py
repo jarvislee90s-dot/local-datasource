@@ -13,7 +13,7 @@ import pandas as pd
 import requests
 
 from local_datasource.config import RoutingConfig, load_config
-from local_datasource.providers.common import CoverageError
+from local_datasource.providers.common import CoverageError, EmptySourceError
 from local_datasource.providers.schema import SchemaDriftError
 
 
@@ -41,10 +41,6 @@ _EMPTY_ERROR_KEYWORDS: tuple[str, ...] = (
     "无数据",
     "empty",
 )
-
-
-class EmptySourceError(ValueError):
-    """单标空表：触发切源，但不冷却厂商。"""
 
 
 class BusinessInputError(ValueError):
@@ -125,18 +121,30 @@ class SourceRouter:
         self,
         routing_config: RoutingConfig | None = None,
         clock: Callable[[], float] | None = None,
+        max_in_flight: int = 2,
     ) -> None:
         self._config = routing_config if routing_config is not None else load_config().routing
         self._clock = clock if clock is not None else time.monotonic
+        self._max_in_flight = max(1, int(max_in_flight))
         self._lock = threading.Lock()
         self._vendor_health: dict[str, _VendorHealth] = {}
+        self._vendor_semaphores: dict[str, threading.BoundedSemaphore] = {}
         self._preferred_region: Region | None = None
 
     def reset(self) -> None:
         """清空厂商健康表与会话区域偏好。"""
         with self._lock:
             self._vendor_health.clear()
+            self._vendor_semaphores.clear()
             self._preferred_region = None
+
+    def _get_semaphore(self, vendor: str) -> threading.BoundedSemaphore:
+        with self._lock:
+            sem = self._vendor_semaphores.get(vendor)
+            if sem is None:
+                sem = threading.BoundedSemaphore(value=self._max_in_flight)
+                self._vendor_semaphores[vendor] = sem
+            return sem
 
     def is_in_cooldown(self, vendor: str) -> bool:
         """判断厂商当前是否处于冷却期内。"""
@@ -182,13 +190,37 @@ class SourceRouter:
             if other_failed >= 2 or (is_half_open and any(r != region for r in ordered_regions)):
                 self._preferred_region = region
 
-    def _invoke(self, fetcher: Callable[[], pd.DataFrame], *, use_timeout: bool) -> pd.DataFrame:
+    def _invoke(
+        self,
+        vendor: str,
+        fetcher: Callable[[], pd.DataFrame],
+        *,
+        use_timeout: bool,
+    ) -> pd.DataFrame:
+        sem = self._get_semaphore(vendor)
+        if not sem.acquire(blocking=False):
+            raise TimeoutError(f"{vendor} 在途请求已达上限({self._max_in_flight})")
+
         timeout = float(self._config.timeout_seconds)
         if not use_timeout or timeout <= 0:
-            return fetcher()
+            try:
+                return fetcher()
+            finally:
+                sem.release()
+
+        def _run() -> pd.DataFrame:
+            try:
+                return fetcher()
+            finally:
+                sem.release()
 
         executor = ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(fetcher)
+        try:
+            future = executor.submit(_run)
+        except BaseException:
+            sem.release()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
         try:
             return future.result(timeout=timeout)
         finally:
@@ -257,7 +289,7 @@ class SourceRouter:
 
         for cand in to_try:
             try:
-                df = self._invoke(cand.fetcher, use_timeout=use_timeout)
+                df = self._invoke(cand.vendor, cand.fetcher, use_timeout=use_timeout)
                 if df is None or df.empty:
                     raise EmptySourceError(f"{cand.vendor} 返回空数据")
             except Exception as exc:
