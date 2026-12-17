@@ -19,6 +19,59 @@ class EmptySourceError(ValueError):
     """单标空表：触发切源，但不冷却厂商。"""
 
 
+class UpstreamRateLimitError(ValueError):
+    """上游限流或网络硬故障（如被 yfinance 内部吞掉并写入 shared._ERRORS 的 429/超时）：触发切源并冷却厂商。"""
+
+
+_YF_RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
+    "ratelimit",
+    "rate limit",
+    "too many",
+    "429",
+    "403",
+    "timeout",
+    "timed out",
+    "connection",
+    "proxy",
+    "ssl",
+    "502",
+    "503",
+    "504",
+)
+
+
+def clear_yf_shared_errors(ticker: str) -> None:
+    """清理 yfinance.shared._ERRORS 中当前 ticker 的残留错误条目。"""
+    try:
+        from yfinance import shared
+    except ImportError:
+        return
+    errors = getattr(shared, "_ERRORS", None)
+    if isinstance(errors, dict):
+        errors.pop(ticker, None)
+        errors.pop(ticker.upper(), None)
+
+
+def raise_if_yf_rate_limited(ticker: str) -> None:
+    """检查 yfinance.shared._ERRORS，若命中限流或网络故障特征则抛 UpstreamRateLimitError。"""
+    try:
+        from yfinance import shared
+    except ImportError:
+        return
+    errors = getattr(shared, "_ERRORS", None)
+    if not isinstance(errors, dict):
+        return
+    err = errors.get(ticker) or errors.get(ticker.upper())
+    if not err:
+        return
+    err_str = str(err)
+    lower = err_str.lower()
+    if any(kw in lower for kw in _YF_RATE_LIMIT_KEYWORDS):
+        raise UpstreamRateLimitError(
+            f"Yahoo Finance({ticker})限流/网络故障: {err_str}。该源在当前网络不可达,请检查网络/代理后重试"
+        )
+
+
 class CoverageError(ValueError):
     """分钟深度不足:请求区间早于数据源实际覆盖。
 
@@ -237,6 +290,7 @@ def fetch_yahoo_daily(
         kwargs["end"] = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     else:
         kwargs["period"] = "max"
+    clear_yf_shared_errors(ticker)
     try:
         df = yf.download(ticker, **kwargs)
     except Exception as e:  # noqa: BLE001 - Yahoo 限流/断网时异常类型不定,统一报网络指引
@@ -244,6 +298,7 @@ def fetch_yahoo_daily(
             f"Yahoo Finance({ticker})请求失败: {e}。该源在当前网络不可达,请检查网络/代理后重试"
         ) from e
     if df is None or df.empty:
+        raise_if_yf_rate_limited(ticker)
         raise EmptySourceError(
             f"Yahoo Finance({ticker})返回空数据。该源在当前网络不可达(或代码无数据),"
             f"请检查网络/代理后重试"

@@ -537,3 +537,35 @@ def test_akshare_empty_data_switches_without_cooling_sina(monkeypatch, tmp_path)
     assert get_router().is_in_cooldown("sina") is False
 
 
+def test_query_yfinance_daily_swallowed_rate_limit_triggers_yahoo_cooldown(monkeypatch, tmp_path):
+    """日线路由路径中 _query_yfinance 遇到 shared._ERRORS 限流时抛 UpstreamRateLimitError 并冷却 yahoo。"""
+    from yfinance import shared
+
+    get_router().reset()
+    errors_dict: dict[str, str] = {}
+    monkeypatch.setattr(shared, "_ERRORS", errors_dict, raising=False)
+
+    def fake_download_rate_limited(ticker, **kwargs):
+        errors_dict[ticker] = "YFRateLimitError('Too Many Requests')"
+        return pd.DataFrame()
+
+    monkeypatch.setattr(yh.yf, "download", fake_download_rate_limited)
+    monkeypatch.setattr(
+        yh,
+        "fetch_stooq_daily",
+        lambda *a, **k: pd.DataFrame({
+            "date": [_today(-1), _today()],
+            "open": [100.0, 101.0],
+            "high": [102.0, 103.0],
+            "low": [99.0, 100.0],
+            "close": [101.0, 102.0],
+            "volume": [1000, 1100],
+        }),
+    )
+
+    path, summary = query_yfinance("AAPL", file_path=str(tmp_path / "rl.csv"), use_yfinance=True)
+    assert os.path.exists(path)
+    assert "Source: stooq (fallback)" in summary
+    assert get_router().is_in_cooldown("yahoo") is True
+
+

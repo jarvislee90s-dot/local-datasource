@@ -254,3 +254,36 @@ def test_fetch_yahoo_daily_passes_configured_timeout_and_raises_empty_source_err
         common.fetch_yahoo_daily("600519.SS", "2026-01-05", "2026-01-06", ["date", "close"])
 
     assert captured["kwargs"]["timeout"] == 9.5
+
+
+def test_fetch_yahoo_daily_swallowed_rate_limit_and_clears_stale_errors(monkeypatch):
+    from yfinance import shared
+    from local_datasource.providers import common
+    from local_datasource.providers.common import EmptySourceError, UpstreamRateLimitError
+
+    errors_dict: dict[str, str] = {"AAPL": "YFRateLimitError('stale error')"}
+    monkeypatch.setattr(shared, "_ERRORS", errors_dict, raising=False)
+
+    # 1) 即使之前有残留 _ERRORS，本次若成功或普通空表，应先清理残留而不误判限流
+    monkeypatch.setattr(common.yf, "download", lambda *a, **kw: pd.DataFrame())
+    with pytest.raises(EmptySourceError):
+        common.fetch_yahoo_daily("AAPL", "2026-01-05", "2026-01-06", ["date", "close"])
+    assert "AAPL" not in errors_dict
+
+    # 2) 本次 yf.download 返回空表且写入限流错误 → 抛 UpstreamRateLimitError
+    def fake_download_rate_limit(ticker, **kwargs):
+        errors_dict[ticker] = "YFRateLimitError('Too Many Requests')"
+        return pd.DataFrame()
+
+    monkeypatch.setattr(common.yf, "download", fake_download_rate_limit)
+    with pytest.raises(UpstreamRateLimitError, match="限流"):
+        common.fetch_yahoo_daily("AAPL", "2026-01-05", "2026-01-06", ["date", "close"])
+
+    # 3) 普通 YFPricesMissingError → 仍抛 EmptySourceError
+    def fake_download_missing(ticker, **kwargs):
+        errors_dict[ticker] = "YFPricesMissingError('no price data')"
+        return pd.DataFrame()
+
+    monkeypatch.setattr(common.yf, "download", fake_download_missing)
+    with pytest.raises(EmptySourceError):
+        common.fetch_yahoo_daily("AAPL", "2026-01-05", "2026-01-06", ["date", "close"])

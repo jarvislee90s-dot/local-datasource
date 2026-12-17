@@ -13,7 +13,11 @@ import pandas as pd
 import requests
 
 from local_datasource.config import RoutingConfig, load_config
-from local_datasource.providers.common import CoverageError, EmptySourceError
+from local_datasource.providers.common import (
+    CoverageError,
+    EmptySourceError,
+    UpstreamRateLimitError,
+)
 from local_datasource.providers.schema import SchemaDriftError
 
 
@@ -45,6 +49,10 @@ _EMPTY_ERROR_KEYWORDS: tuple[str, ...] = (
 
 class BusinessInputError(ValueError):
     """业务参数或前置护栏错误：立即上抛，不切源不冷却。"""
+
+
+class LocalQuotaFullError(RuntimeError):
+    """本地并发配额已满：立即切源，但不冷却健康厂商。"""
 
 
 @dataclass
@@ -85,17 +93,20 @@ class _VendorHealth:
     last_probe_at: float = 0.0
 
 
-def classify_error(exc: Exception) -> Literal["business", "empty", "coverage", "hard"]:
-    """将异常归类为 business（不切源不冷却）、coverage（切源不冷却且全败重抛）、empty（切源不冷却）或 hard（切源并冷却）。"""
+def classify_error(exc: Exception) -> Literal["business", "empty", "coverage", "local_busy", "hard"]:
+    """将异常归类为 business（不切源不冷却）、coverage（切源不冷却且全败重抛）、empty（切源不冷却）、local_busy（切源不冷却）或 hard（切源并冷却）。"""
     if isinstance(exc, CoverageError):
         return "coverage"
     if isinstance(exc, BusinessInputError):
         return "business"
     if isinstance(exc, EmptySourceError):
         return "empty"
+    if isinstance(exc, LocalQuotaFullError):
+        return "local_busy"
     if isinstance(
         exc,
         (
+            UpstreamRateLimitError,
             SchemaDriftError,
             TimeoutError,
             FuturesTimeoutError,
@@ -199,7 +210,7 @@ class SourceRouter:
     ) -> pd.DataFrame:
         sem = self._get_semaphore(vendor)
         if not sem.acquire(blocking=False):
-            raise TimeoutError(f"{vendor} 在途请求已达上限({self._max_in_flight})")
+            raise LocalQuotaFullError(f"{vendor} 在途请求已达上限({self._max_in_flight})")
 
         timeout = float(self._config.timeout_seconds)
         if not use_timeout or timeout <= 0:

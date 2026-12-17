@@ -15,7 +15,12 @@ import yfinance as yf
 
 from local_datasource.config import load_config
 from local_datasource.formatters import format_csv_output
-from local_datasource.providers.common import CoverageError, guard_minute_depth
+from local_datasource.providers.common import (
+    CoverageError,
+    clear_yf_shared_errors,
+    guard_minute_depth,
+    raise_if_yf_rate_limited,
+)
 from local_datasource.providers.router import EmptySourceError, SourceCandidate, get_router
 from local_datasource.providers.schema import (
     guard_preflight_minute_span,
@@ -194,8 +199,10 @@ def _query_yfinance(
     else:
         kwargs["period"] = period
 
+    clear_yf_shared_errors(ticker)
     df = yf.download(ticker.upper(), **kwargs)
-    if df is None:
+    if df is None or df.empty:
+        raise_if_yf_rate_limited(ticker)
         return pd.DataFrame()
 
     # yfinance 单标的也返回 (Field, Ticker) 两层列索引：取字段层（Close 而非 Close AAPL）

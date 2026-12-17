@@ -429,3 +429,44 @@ def test_fetch_tencent_http_daily_none_adjust_rejects_qfqday_only(monkeypatch):
     )
     with pytest.raises(EmptySourceError, match="day"):
         sources.fetch_tencent_http_daily("sh600519", "2026-01-01", "2026-01-10", adjust="none")
+
+
+def test_fetch_eastmoney_us_daily_malformed_response_raises_schema_drift_and_stops(monkeypatch):
+    import akshare as ak
+    from local_datasource.config import RoutingConfig
+    from local_datasource.providers.router import SourceCandidate, SourceRouter
+    from local_datasource.providers.schema import SchemaDriftError
+
+    called_symbols: list[str] = []
+
+    def fake_stock_us_hist_em(symbol, period="daily", start_date="", end_date="", adjust=""):
+        called_symbols.append(symbol)
+        if symbol == "105.IBM":
+            raise KeyError("klines")
+        return pd.DataFrame({"日期": ["2026-01-05"], "收盘": [220.0]})
+
+    monkeypatch.setattr(ak, "stock_us_hist_em", fake_stock_us_hist_em)
+
+    # 105.IBM 抛 KeyError("klines") -> 立即抛 SchemaDriftError，不再尝试 106.IBM / 107.IBM
+    with pytest.raises(SchemaDriftError, match="响应格式异常"):
+        sources.fetch_eastmoney_us_daily("IBM", "2026-01-01", "2026-01-10")
+    assert called_symbols == ["105.IBM"]
+
+    # 经由路由器时，eastmoney 被判定为硬故障并进入冷却，同时切源至 stooq
+    called_symbols.clear()
+    router = SourceRouter(RoutingConfig())
+    res = router.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="eastmoney",
+                region="cn",
+                fetcher=lambda: sources.fetch_eastmoney_us_daily("IBM", "2026-01-01", "2026-01-10"),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: pd.DataFrame({"date": ["2026-01-05"]})),
+        ],
+    )
+    assert called_symbols == ["105.IBM"]
+    assert res.source == "stooq"
+    assert res.fallback_from == "eastmoney"
+    assert router.is_in_cooldown("eastmoney") is True

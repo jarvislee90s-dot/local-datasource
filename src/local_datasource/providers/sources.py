@@ -8,6 +8,7 @@ import requests
 from local_datasource.config import load_config
 from local_datasource.providers.common import filter_by_date
 from local_datasource.providers.router import EmptySourceError
+from local_datasource.providers.schema import SchemaDriftError
 
 
 _HEADERS: dict[str, str] = {"User-Agent": "Mozilla/5.0"}
@@ -383,7 +384,12 @@ def fetch_eastmoney_us_daily(
                 adjust=em_adjust,
             )
         except (TypeError, KeyError) as exc:
-            raise EmptySourceError(f"eastmoney 未找到美股代码 {ticker}") from exc
+            if isinstance(exc, TypeError) and (
+                "'NoneType' object is not subscriptable" in str(exc)
+                or "nonetype" in str(exc).lower()
+            ):
+                raise EmptySourceError(f"eastmoney 未找到美股代码 {ticker}") from exc
+            raise SchemaDriftError(f"eastmoney 美股响应格式异常: {exc}") from exc
         if df is None or df.empty:
             raise EmptySourceError(f"eastmoney 未找到美股代码 {ticker}")
         return df
@@ -398,8 +404,13 @@ def fetch_eastmoney_us_daily(
                 end_date=end_fmt,
                 adjust=em_adjust,
             )
-        except (TypeError, KeyError):
-            continue
+        except (TypeError, KeyError) as exc:
+            if isinstance(exc, TypeError) and (
+                "'NoneType' object is not subscriptable" in str(exc)
+                or "nonetype" in str(exc).lower()
+            ):
+                continue
+            raise SchemaDriftError(f"eastmoney 美股响应格式异常: {exc}") from exc
         if df is not None and not df.empty:
             return df
     raise EmptySourceError(f"eastmoney 未找到美股代码 {ticker}")

@@ -14,8 +14,10 @@ from local_datasource.providers.router import (
     BusinessInputError,
     EmptySourceError,
     FetchResult,
+    LocalQuotaFullError,
     SourceCandidate,
     SourceRouter,
+    UpstreamRateLimitError,
     classify_error,
     get_router,
 )
@@ -358,6 +360,8 @@ def test_classify_error_rules() -> None:
     assert classify_error(CoverageError("depth")) == "coverage"
     assert classify_error(BusinessInputError("bad param")) == "business"
     assert classify_error(EmptySourceError("empty")) == "empty"
+    assert classify_error(LocalQuotaFullError("busy")) == "local_busy"
+    assert classify_error(UpstreamRateLimitError("429")) == "hard"
     assert classify_error(SchemaDriftError("col missing")) == "hard"
     assert classify_error(TimeoutError("t")) == "hard"
     assert classify_error(FuturesTimeoutError("ft")) == "hard"
@@ -668,6 +672,122 @@ def test_router_in_flight_limit_rejects_excess_concurrent_requests() -> None:
         assert res3.source == "fast_src"
         assert slow_calls == 2
         assert elapsed < 0.04
+        assert router.is_in_cooldown("slow_src") is False
     finally:
         release.set()
+
+
+def test_local_quota_full_switches_without_cooling_healthy_vendor() -> None:
+    import threading
+
+    clock = FakeClock(9000.0)
+    router = SourceRouter(RoutingConfig(timeout_seconds=5.0, cooldown_steps=[180]), clock=clock, max_in_flight=2)
+
+    entered = 0
+    both_entered = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+
+    def healthy_slow_sina() -> pd.DataFrame:
+        nonlocal entered
+        with lock:
+            entered += 1
+            if entered >= 2:
+                both_entered.set()
+        release.wait(timeout=2.0)
+        return _sample_df("sina")
+
+    results: list[FetchResult] = []
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            res = router.fetch(
+                "stock_daily",
+                [
+                    SourceCandidate(vendor="sina", region="cn", fetcher=healthy_slow_sina),
+                    SourceCandidate(vendor="eastmoney", region="cn", fetcher=lambda: _sample_df("em")),
+                ],
+            )
+            results.append(res)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    try:
+        for t in threads:
+            t.start()
+        assert both_entered.wait(timeout=1.0)
+
+        # 两笔健康请求占满 sina 配额，第 3 笔请求自动切到 eastmoney，且绝不冷却健康的 sina
+        res3 = router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(vendor="sina", region="cn", fetcher=healthy_slow_sina),
+                SourceCandidate(vendor="eastmoney", region="cn", fetcher=lambda: _sample_df("em_fb")),
+            ],
+        )
+        assert res3.source == "eastmoney"
+        assert res3.fallback_from == "sina"
+        assert router.is_in_cooldown("sina") is False
+    finally:
+        release.set()
+        for t in threads:
+            t.join(timeout=2.0)
+
+    assert not errors
+    assert len(results) == 2
+    assert router.is_in_cooldown("sina") is False
+
+
+def test_yahoo_swallowed_rate_limit_in_shared_errors_triggers_cooldown(monkeypatch) -> None:
+    from yfinance import shared
+    from local_datasource.providers import common
+
+    errors_dict: dict[str, str] = {}
+    monkeypatch.setattr(shared, "_ERRORS", errors_dict, raising=False)
+
+    def fake_download_rate_limited(ticker, **kwargs):
+        errors_dict[ticker] = "YFRateLimitError('Too Many Requests')"
+        return pd.DataFrame()
+
+    monkeypatch.setattr(common.yf, "download", fake_download_rate_limited)
+
+    router = SourceRouter(RoutingConfig(cooldown_steps=[180]))
+    res = router.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="yahoo",
+                region="overseas",
+                fetcher=lambda: common.fetch_yahoo_daily("AAPL", "2026-01-01", "2026-01-10", ["date", "close"]),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: _sample_df("stooq")),
+        ],
+    )
+    assert res.source == "stooq"
+    assert res.fallback_from == "yahoo"
+    assert router.is_in_cooldown("yahoo") is True
+
+    # 对照验证：普通空表（_ERRORS 为空或 YFPricesMissingError）→ 抛 EmptySourceError，不冷却 yahoo
+    router2 = SourceRouter(RoutingConfig(cooldown_steps=[180]))
+
+    def fake_download_missing(ticker, **kwargs):
+        errors_dict[ticker] = "YFPricesMissingError('possibly delisted')"
+        return pd.DataFrame()
+
+    monkeypatch.setattr(common.yf, "download", fake_download_missing)
+    res2 = router2.fetch(
+        "us_daily",
+        [
+            SourceCandidate(
+                vendor="yahoo",
+                region="overseas",
+                fetcher=lambda: common.fetch_yahoo_daily("UNKNOWN", "2026-01-01", "2026-01-10", ["date", "close"]),
+            ),
+            SourceCandidate(vendor="stooq", region="overseas", fetcher=lambda: _sample_df("stooq")),
+        ],
+    )
+    assert res2.source == "stooq"
+    assert router2.is_in_cooldown("yahoo") is False
 
