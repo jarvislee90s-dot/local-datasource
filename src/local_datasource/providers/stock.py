@@ -4,13 +4,17 @@
 """
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime
+from importlib import resources
+from pathlib import Path
 from typing import Literal
 
 import akshare as ak
 import pandas as pd
 import requests
+import yaml
 
 from local_datasource.formatters import format_csv_output
 from local_datasource.providers.common import (
@@ -93,6 +97,34 @@ def _normalize_us_code(ticker: str) -> str:
 
 def _a_digits(symbol: str) -> str:
     return re.sub(r"^(sh|sz|bj)", "", symbol, flags=re.IGNORECASE)
+
+
+def resolve_trusted_listing_date(symbol: str, market: str = "a") -> str | None:
+    """从包内可信上市日元数据查询上市日期（仅支持 market='a'；未收录返回 None，绝不从行情反推）。"""
+    if market != "a":
+        return None
+    norm = _normalize_a_code(str(symbol or "").strip().lower())
+    if not norm:
+        return None
+    override_path = os.environ.get("LOCAL_DATASOURCE_LISTING_DATES_FILE", "").strip()
+    if override_path:
+        text = Path(override_path).read_text(encoding="utf-8")
+    else:
+        text = (
+            resources.files("local_datasource")
+            .joinpath("assets/listing_dates.yaml")
+            .read_text(encoding="utf-8")
+        )
+    data = yaml.safe_load(text) or {}
+    if not isinstance(data, dict):
+        return None
+    market_map = data.get("a")
+    if not isinstance(market_map, dict):
+        return None
+    val = market_map.get(norm)
+    if isinstance(val, str) and val.strip():
+        return val.strip()[:10]
+    return None
 
 
 def _yahoo_candidate(
@@ -500,10 +532,13 @@ def query_stock(
 
     start_fmt = datetime.strptime(start_date, "%Y-%m-%d").strftime("%Y%m%d")
     end_fmt = datetime.strptime(end_date, "%Y-%m-%d").strftime("%Y%m%d")
+    effective_listing = listing_date or (
+        resolve_trusted_listing_date(ticker, market="a") if market == "a" else None
+    )
 
     if market == "a":
         candidates = _query_stock_a_daily(
-            ticker, start_date, end_date, start_fmt, end_fmt, adjust, listing_date=listing_date
+            ticker, start_date, end_date, start_fmt, end_fmt, adjust, listing_date=effective_listing
         )
     elif market == "hk":
         candidates = _query_stock_hk_daily(

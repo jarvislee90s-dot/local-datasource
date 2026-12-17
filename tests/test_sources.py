@@ -524,3 +524,120 @@ def test_fetch_tencent_http_daily_hk_us_not_skip_cn_national_holiday(monkeypatch
                 listing_date="2026-10-01",
             )
 
+
+def test_fetch_tencent_http_daily_effective_window_and_pre_ipo_zero_requests(monkeypatch):
+    """已知上市日时：分段与单段均以 effective_start/end 发起请求并裁剪；完全上市前/纯未来空交集发 0 次请求。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.router import EmptySourceError
+
+    cn_tz = timezone(timedelta(hours=8))
+    monkeypatch.setattr(
+        sources,
+        "cn_now",
+        lambda: real_datetime(2026, 12, 17, 15, 30, 0, tzinfo=cn_tz),
+        raising=False,
+    )
+
+    # 1) 跨两年窗口 (2018-01-01 ~ 2022-12-31, listing_date=2020-07-20)
+    calls_multi: list[str] = []
+
+    def fake_get_multi(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        calls_multi.append(param)
+        seg_start = param.split(",")[2]
+        if seg_start == "2020-07-20":
+            rows = [
+                ["2020-07-17", "999.0", "999.0", "999.0", "999.0", "9999"],
+                ["2020-07-20", "100.0", "101.0", "102.0", "99.0", "1000"],
+                ["2020-07-21", "101.0", "102.0", "103.0", "100.0", "1000"],
+            ]
+        elif seg_start == "2022-01-01":
+            rows = [["2022-01-04", "102.0", "103.0", "104.0", "101.0", "1000"]]
+        else:
+            rows = []
+        return _make_response(json_data={"code": 0, "data": {"sh688256": {"qfqday": rows}}})
+
+    monkeypatch.setattr(sources.requests, "get", fake_get_multi)
+    df_multi = sources.fetch_tencent_http_daily(
+        "sh688256",
+        start_date="2018-01-01",
+        end_date="2022-12-31",
+        adjust="qfq",
+        listing_date="2020-07-20",
+    )
+    assert len(calls_multi) == 2
+    assert calls_multi[0] == "sh688256,day,2020-07-20,2021-12-31,640,qfq"
+    assert calls_multi[1] == "sh688256,day,2022-01-01,2022-12-31,640,qfq"
+    assert "2020-07-17" not in df_multi["date"].tolist()
+    assert df_multi["date"].tolist() == ["2020-07-20", "2020-07-21", "2022-01-04"]
+    assert df_multi["close"].tolist() == [101.0, 102.0, 103.0]
+
+    # 2) 单段窗口 (2020-07-17 ~ 2020-07-21, listing_date=2020-07-20)
+    calls_single: list[str] = []
+
+    def fake_get_single(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        calls_single.append(param)
+        rows = [
+            ["2020-07-17", "999.0", "999.0", "999.0", "999.0", "9999"],
+            ["2020-07-20", "100.0", "101.0", "102.0", "99.0", "1000"],
+            ["2020-07-21", "101.0", "102.0", "103.0", "100.0", "1000"],
+        ]
+        return _make_response(json_data={"code": 0, "data": {"sh688256": {"qfqday": rows}}})
+
+    monkeypatch.setattr(sources.requests, "get", fake_get_single)
+    df_single = sources.fetch_tencent_http_daily(
+        "sh688256",
+        start_date="2020-07-17",
+        end_date="2020-07-21",
+        adjust="qfq",
+        listing_date="2020-07-20",
+    )
+    assert calls_single == ["sh688256,day,2020-07-20,2020-07-21,640,qfq"]
+    assert "2020-07-17" not in df_single["date"].tolist()
+    assert df_single["date"].tolist() == ["2020-07-20", "2020-07-21"]
+    assert df_single["close"].tolist() == [101.0, 102.0]
+
+    # 3) 完全上市前窗口 (2018-01-01 ~ 2019-12-31, listing_date=2020-07-20) -> 0 次请求
+    calls_zero: list[str] = []
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda url, params=None, **kw: calls_zero.append((params or {}).get("param", ""))
+        or _make_response(json_data={"code": 0, "data": {}}),
+    )
+    with pytest.raises(EmptySourceError, match="有效区间为空"):
+        sources.fetch_tencent_http_daily(
+            "sh688256",
+            start_date="2018-01-01",
+            end_date="2019-12-31",
+            adjust="qfq",
+            listing_date="2020-07-20",
+        )
+    assert calls_zero == []
+
+    # 4) 纯未来窗口 -> 0 次请求
+    with pytest.raises(EmptySourceError, match="有效区间为空"):
+        sources.fetch_tencent_http_daily(
+            "sh688256",
+            start_date="2027-01-01",
+            end_date="2027-01-10",
+            adjust="qfq",
+        )
+    assert calls_zero == []
+
+    # 5) 单段已上市但有效区间含交易日却无数据 (adjust="none") -> 抛 EmptySourceError
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: _make_response(json_data={"code": 0, "data": {"sh688256": {"day": []}}}),
+    )
+    with pytest.raises(EmptySourceError, match="无数据"):
+        sources.fetch_tencent_http_daily(
+            "sh688256",
+            start_date="2020-07-20",
+            end_date="2020-07-21",
+            adjust="none",
+            listing_date="2020-07-20",
+        )
+

@@ -1090,9 +1090,8 @@ def test_query_stock_cambricon_pre_ipo_empty_page_allowed(monkeypatch, tmp_path)
 
     def fake_get(url, params=None, headers=None, timeout=None):
         seg_start = (params or {}).get("param", "").split(",")[2]
-        if seg_start == "2018-01-01":
-            rows = []
-        elif seg_start == "2020-01-01":
+        assert not seg_start.startswith("2018-"), "2018-19 上市前分段不应发出腾讯请求"
+        if seg_start == "2020-07-20":
             rows = [["2020-07-20", "250.0", "212.4", "295.0", "205.0", "10000"]]
         else:
             rows = [["2022-01-04", "95.0", "96.0", "97.0", "94.0", "5000"]]
@@ -1422,6 +1421,238 @@ def test_query_stock_a_min_exact_duplicate_slot_dedups_without_switching(monkeyp
     written = pd.read_csv(out_path)
     assert len(written) == 48
     assert written["datetime"].is_unique
+
+
+def test_query_stock_tencent_effective_window_multi_and_single_segment(monkeypatch, tmp_path):
+    """688256 (listing_date=2020-07-20) 跨两年与单段双场景：请求起点严格为 2020-07-20 且 CSV 不含 2020-07-17。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    cn_tz = timezone(timedelta(hours=8))
+    monkeypatch.setattr(
+        sources,
+        "cn_now",
+        lambda: real_datetime(2026, 12, 17, 15, 30, 0, tzinfo=cn_tz),
+        raising=False,
+    )
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+
+    # 1) 跨两年窗口 2018-01-01 ~ 2022-12-31
+    calls_multi: list[str] = []
+
+    def fake_get_multi(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        calls_multi.append(param)
+        seg_start = param.split(",")[2]
+        if seg_start == "2020-07-20":
+            rows = [
+                ["2020-07-17", "999.0", "999.0", "999.0", "999.0", "9999"],
+                ["2020-07-20", "100.0", "101.0", "102.0", "99.0", "1000"],
+                ["2020-07-21", "101.0", "102.0", "103.0", "100.0", "1000"],
+            ]
+        elif seg_start == "2022-01-01":
+            rows = [["2022-01-04", "102.0", "103.0", "104.0", "101.0", "1000"]]
+        else:
+            rows = []
+        return type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"code": 0, "data": {"sh688256": {"qfqday": rows}}},
+        })()
+
+    get_router().reset()
+    monkeypatch.setattr(sources.requests, "get", fake_get_multi)
+    multi_path = tmp_path / "688256_multi.csv"
+    _, summary_multi = query_stock(
+        "688256", market="a", start_date="2018-01-01", end_date="2022-12-31",
+        file_path=str(multi_path), adjust="qfq", listing_date="2020-07-20",
+    )
+    assert "Source: tencent (fallback)" in summary_multi
+    assert len(calls_multi) == 2
+    assert calls_multi[0].split(",")[2] == "2020-07-20"
+    assert not any("2018-" in c or "2019-" in c for c in calls_multi)
+    df_multi = pd.read_csv(multi_path)
+    assert "2020-07-17" not in df_multi["date"].tolist()
+    assert df_multi["date"].tolist() == ["2020-07-20", "2020-07-21", "2022-01-04"]
+    assert df_multi["close"].tolist() == [101.0, 102.0, 103.0]
+
+    # 2) 单段窗口 2020-07-17 ~ 2020-07-21
+    calls_single: list[str] = []
+
+    def fake_get_single(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        calls_single.append(param)
+        rows = [
+            ["2020-07-17", "999.0", "999.0", "999.0", "999.0", "9999"],
+            ["2020-07-20", "100.0", "101.0", "102.0", "99.0", "1000"],
+            ["2020-07-21", "101.0", "102.0", "103.0", "100.0", "1000"],
+        ]
+        return type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"code": 0, "data": {"sh688256": {"qfqday": rows}}},
+        })()
+
+    get_router().reset()
+    monkeypatch.setattr(sources.requests, "get", fake_get_single)
+    single_path = tmp_path / "688256_single.csv"
+    _, summary_single = query_stock(
+        "688256", market="a", start_date="2020-07-17", end_date="2020-07-21",
+        file_path=str(single_path), adjust="qfq", listing_date="2020-07-20",
+    )
+    assert "Source: tencent (fallback)" in summary_single
+    assert len(calls_single) == 1
+    assert calls_single[0].split(",")[2] == "2020-07-20"
+    df_single = pd.read_csv(single_path)
+    assert "2020-07-17" not in df_single["date"].tolist()
+    assert df_single["date"].tolist() == ["2020-07-20", "2020-07-21"]
+    assert df_single["close"].tolist() == [101.0, 102.0]
+
+
+def test_query_stock_pre_ipo_window_zero_tencent_requests_and_switches_source(monkeypatch, tmp_path):
+    """完全上市前窗口 2018-01-01~2019-12-31 (listing_date=2020-07-20)：腾讯请求次数严格为 0；已上市有效范围空仍切源。"""
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+
+    tx_calls: list[str] = []
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        tx_calls.append((params or {}).get("param", ""))
+        return type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"code": 0, "data": {"sh688256": {"qfqday": []}}},
+        })()
+
+    monkeypatch.setattr(sources.requests, "get", fake_get)
+
+    # 1) 完全上市前窗口 -> 腾讯请求次数严格为 0
+    get_router().reset()
+    pre_path = tmp_path / "pre_ipo_zero.csv"
+    with pytest.raises(Exception):
+        query_stock(
+            "688256", market="a", start_date="2018-01-01", end_date="2019-12-31",
+            file_path=str(pre_path), adjust="qfq", listing_date="2020-07-20",
+        )
+    assert tx_calls == []
+    assert not pre_path.exists()
+
+    # 2) 已上市但本页有效范围无数据 -> 切源到 baostock
+    get_router().reset()
+    bs_df = pd.DataFrame({
+        "date": ["2020-07-20", "2020-07-21"],
+        "open": [100.0, 101.0], "high": [102.0, 103.0],
+        "low": [99.0, 100.0], "close": [101.0, 102.0], "volume": [1000.0, 1000.0],
+    })
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_df.copy())
+    post_path = tmp_path / "post_ipo_empty_switch.csv"
+    _, summary = query_stock(
+        "688256", market="a", start_date="2020-07-20", end_date="2020-07-21",
+        file_path=str(post_path), adjust="qfq", listing_date="2020-07-20",
+    )
+    assert len(tx_calls) == 1
+    assert "Source: baostock (fallback)" in summary
+    assert len(pd.read_csv(post_path)) == 2
+
+
+def test_server_query_stock_trusted_listing_date_evidence_vs_no_evidence(monkeypatch, tmp_path):
+    """真实 MCP server.query_stock 对照：有可信上市日证据(688256)跳过 2018-19 命中腾讯并剔除 07-17；无证据(688999)拒绝空页切源或报错不落盘。"""
+    from local_datasource import server
+    from local_datasource.providers import sources, stock
+    from local_datasource.providers.router import get_router
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail)
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+
+    # 1) 有证据：688256 命中本地可信上市日 2020-07-20
+    calls_688256: list[str] = []
+
+    def fake_get_688256(url, params=None, headers=None, timeout=None):
+        param = (params or {}).get("param", "")
+        calls_688256.append(param)
+        seg_start = param.split(",")[2]
+        if seg_start == "2020-07-20":
+            rows = [
+                ["2020-07-17", "999.0", "999.0", "999.0", "999.0", "9999"],
+                ["2020-07-20", "100.0", "101.0", "102.0", "99.0", "1000"],
+                ["2020-07-21", "101.0", "102.0", "103.0", "100.0", "1000"],
+            ]
+        elif seg_start == "2022-01-01":
+            rows = [["2022-01-04", "102.0", "103.0", "104.0", "101.0", "1000"]]
+        else:
+            rows = []
+        return type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"code": 0, "data": {"sh688256": {"qfqday": rows}}},
+        })()
+
+    get_router().reset()
+    monkeypatch.setattr(sources.requests, "get", fake_get_688256)
+    out_688256 = tmp_path / "mcp_688256.csv"
+    summary_688256 = server.query_stock(
+        ticker="688256", market="a", start_date="2018-01-01", end_date="2022-12-31",
+        file_path=str(out_688256), adjust="qfq",
+    )
+    assert "Source: tencent (fallback)" in summary_688256
+    assert len(calls_688256) == 2
+    assert calls_688256[0].split(",")[2] == "2020-07-20"
+    df_688256 = pd.read_csv(out_688256)
+    assert "2020-07-17" not in df_688256["date"].tolist()
+    assert df_688256["date"].tolist() == ["2020-07-20", "2020-07-21", "2022-01-04"]
+
+    # 2) 无证据：688999 未收录于可信元数据 -> 2018-19 空页拒绝腾讯并切源至 baostock
+    def fake_get_688999(url, params=None, headers=None, timeout=None):
+        return type("Resp", (), {
+            "raise_for_status": lambda self: None,
+            "json": lambda self: {"code": 0, "data": {"sh688999": {"qfqday": []}}},
+        })()
+
+    bs_df = pd.DataFrame({
+        "date": ["2020-07-20", "2022-01-04"],
+        "open": [50.0, 52.0], "high": [51.0, 53.0],
+        "low": [49.0, 51.0], "close": [50.5, 52.5], "volume": [1000.0, 1000.0],
+    })
+    get_router().reset()
+    monkeypatch.setattr(sources.requests, "get", fake_get_688999)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: bs_df.copy())
+    out_688999_ok = tmp_path / "mcp_688999_ok.csv"
+    summary_688999_ok = server.query_stock(
+        ticker="688999", market="a", start_date="2018-01-01", end_date="2022-12-31",
+        file_path=str(out_688999_ok), adjust="qfq",
+    )
+    assert "Source: baostock (fallback)" in summary_688999_ok
+    assert len(pd.read_csv(out_688999_ok)) == 2
+
+    # 3) 无证据且全源失败 -> 返回 Error calling query_stock: 且 CSV 不落盘
+    get_router().reset()
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+    out_688999_fail = tmp_path / "mcp_688999_fail.csv"
+    err_msg = server.query_stock(
+        ticker="688999", market="a", start_date="2018-01-01", end_date="2022-12-31",
+        file_path=str(out_688999_fail), adjust="qfq",
+    )
+    assert err_msg.startswith("Error calling query_stock:")
+    assert not out_688999_fail.exists()
 
 
 def test_query_stock_a_min_premarket_0840_strips_future_today_1500_bar(monkeypatch, tmp_path):

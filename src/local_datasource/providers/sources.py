@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 import io
-from datetime import datetime
 
 import pandas as pd
 import requests
 
 from local_datasource.config import load_config
-from local_datasource.providers.common import filter_by_date, is_cn_trading_day
+from local_datasource.providers.common import cn_now, filter_by_date, is_cn_trading_day
 from local_datasource.providers.router import EmptySourceError
 from local_datasource.providers.schema import SchemaDriftError
 
@@ -110,31 +109,40 @@ def fetch_tencent_http_daily(
     adj = (adjust or "none").lower()
     adj_param = adj if adj in ("qfq", "hfq") else ""
 
+    today = cn_now().strftime("%Y-%m-%d")
+    effective_start = (
+        max(start_date[:10], listing_date[:10])
+        if (start_date and listing_date)
+        else (listing_date[:10] if listing_date else (start_date[:10] if start_date else None))
+    )
+    effective_end = min(end_date[:10], today) if end_date else None
+    if effective_start and effective_end and effective_start > effective_end:
+        raise EmptySourceError(f"tencent 有效区间为空({effective_start}~{effective_end})")
+
     if start_date and end_date:
         start_year = int(start_date[:4])
         end_year = int(end_date[:4])
         if end_year - start_year >= 2:
-            today = datetime.now().strftime("%Y-%m-%d")
             frames: list[pd.DataFrame] = []
             for year in range(start_year, end_year + 1, 2):
                 seg_start = max(start_date[:10], f"{year}-01-01")
                 seg_end = min(end_date[:10], f"{year + 1}-12-31")
-                eff_start = max(seg_start, listing_date[:10]) if listing_date else seg_start
-                eff_end = min(seg_end, today)
-                if eff_start > eff_end:
+                req_start = max(seg_start, effective_start) if effective_start else seg_start
+                req_end = min(seg_end, effective_end) if effective_end else seg_end
+                if req_start > req_end:
                     continue
                 seg_df, has_rows = _fetch_tencent_daily_segment(
-                    symbol, seg_start, eff_end, adj_param, cols
+                    symbol, req_start, req_end, adj_param, cols
                 )
                 if has_rows:
                     frames.append(seg_df)
                 else:
                     has_trading_day = any(
                         _is_tencent_market_trading_day(symbol, d)
-                        for d in pd.date_range(eff_start, eff_end, freq="D")
+                        for d in pd.date_range(req_start, req_end, freq="D")
                     )
                     if has_trading_day:
-                        raise EmptySourceError(f"tencent 分段 {seg_start}~{seg_end} 在有效窗口内无数据")
+                        raise EmptySourceError(f"tencent 分段 {req_start}~{req_end} 在有效窗口内无数据")
 
             if not frames:
                 if adj_param:
@@ -146,18 +154,25 @@ def fetch_tencent_http_daily(
             if df["date"].duplicated().any():
                 raise SchemaDriftError("tencent 跨页合并存在同日价格冲突")
             df = df.sort_values("date").reset_index(drop=True)
-            df = filter_by_date(df, start_date=start_date, end_date=end_date, date_col="date")
+            df = filter_by_date(df, start_date=effective_start, end_date=effective_end, date_col="date")
             return df.reset_index(drop=True)
 
     df, has_rows = _fetch_tencent_daily_segment(
-        symbol, start_date or "", end_date or "", adj_param, cols
+        symbol, effective_start or "", effective_end or "", adj_param, cols
     )
     if not has_rows:
         if adj_param:
             raise EmptySourceError(f"tencent 缺少 {adj_param}day 复权数据")
+        if effective_start and effective_end:
+            has_trading_day = any(
+                _is_tencent_market_trading_day(symbol, d)
+                for d in pd.date_range(effective_start, effective_end, freq="D")
+            )
+            if has_trading_day:
+                raise EmptySourceError(f"tencent 区间 {effective_start}~{effective_end} 在有效窗口内无数据")
         return pd.DataFrame(columns=cols)
-    if start_date or end_date:
-        df = filter_by_date(df, start_date=start_date, end_date=end_date, date_col="date")
+    if effective_start or effective_end:
+        df = filter_by_date(df, start_date=effective_start, end_date=effective_end, date_col="date")
     return df.reset_index(drop=True)
 
 
