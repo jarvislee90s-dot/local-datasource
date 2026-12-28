@@ -467,12 +467,69 @@ def test_guard_cn_minute_slots_returns_cleaned_df_dedups_strips_future_and_rejec
         )
 
 
-def test_expected_cn_minute_slots_rejects_unverified_calendar_year():
-    """休市日历未核实年份(如 2023 年)必须直接抛 CoverageError，不能宣称覆盖完整。"""
-    from local_datasource.providers.common import CoverageError, expected_cn_minute_slots
+def test_expected_cn_minute_slots_2027_verified_and_unverified_warns():
+    """2027 年已核实官方休市日；未核实年份(如 2023/2028)回退工作日并附告警而非炸掉。"""
+    from local_datasource.providers.common import expected_cn_minute_slots, guard_cn_minute_slots
 
-    with pytest.raises(CoverageError, match="日历"):
+    assert expected_cn_minute_slots("2027-01-01", "2027-01-01", freq="5") == []
+    assert expected_cn_minute_slots("2027-02-08", "2027-02-12", freq="5") == []
+    slots_2023 = expected_cn_minute_slots("2023-05-04", "2023-05-04", freq="5")
+    assert len(slots_2023) == 48
+    df = pd.DataFrame({
+        "datetime": slots_2023,
+        "open": [10.0] * 48,
+        "high": [10.5] * 48,
+        "low": [9.5] * 48,
+        "close": [10.2] * 48,
+        "volume": [100.0] * 48,
+    })
+    out = guard_cn_minute_slots(df, "2023-05-04", "2023-05-04", freq="5", source="新浪")
+    assert len(out) == 48
+    assert "2023" in out.attrs.get("coverage_warning", "")
+
+
+def test_guard_cn_daily_coverage_empty_after_halt_strip_pending_today_no_index_error():
+    """P0-1: 剔除停牌行后 out 为空且 expected_days 仅含盘后未更新的 today_sh 时抛 CoverageError 而非 IndexError。"""
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers.common import CoverageError, guard_cn_daily_coverage
+
+    cn_tz = timezone(timedelta(hours=8))
+    now_fn = lambda: real_datetime(2026, 12, 28, 16, 0, 0, tzinfo=cn_tz)
+    df = pd.DataFrame({
+        "date": ["2026-12-25"],
+        "open": [10.0], "high": [10.5], "low": [9.5], "close": [10.2], "volume": [100.0],
+    })
+    with pytest.raises(CoverageError, match="2026-12-28") as exc_info:
+        guard_cn_daily_coverage(
+            df,
+            "2026-12-25",
+            "2026-12-28",
+            suspended_days={"2026-12-25"},
+            now_fn=now_fn,
+        )
+    assert exc_info.value.soft_partial is False
+    assert exc_info.value.partial_df is None
+
+
+def test_guard_cn_minute_slots_unverified_year_holiday_span_warns_not_raises():
+    """P1-4: 未核实年份跨越法定节假日(2023 五一)不误抛 CoverageError，仅附年份告警。"""
+    from local_datasource.providers.common import expected_cn_minute_slots, guard_cn_minute_slots
+
+    slots = (
         expected_cn_minute_slots("2023-05-04", "2023-05-04", freq="5")
+        + expected_cn_minute_slots("2023-05-05", "2023-05-05", freq="5")
+    )
+    df = pd.DataFrame({
+        "datetime": slots,
+        "open": [10.0] * len(slots),
+        "high": [10.5] * len(slots),
+        "low": [9.5] * len(slots),
+        "close": [10.2] * len(slots),
+        "volume": [100.0] * len(slots),
+    })
+    out = guard_cn_minute_slots(df, "2023-05-01", "2023-05-05", freq="5", source="Baostock")
+    assert len(out) == len(slots)
+    assert "2023" in out.attrs.get("coverage_warning", "")
 
 
 def test_guard_cn_minute_slots_missing_required_cols_raises_schema_drift():

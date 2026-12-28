@@ -11,6 +11,7 @@ import akshare as ak
 import pandas as pd
 
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
 from local_datasource.providers.router import SourceCandidate, get_router
 from local_datasource.providers.schema import guard_preflight_minute_span
 
@@ -46,7 +47,7 @@ def _query_overview(keyword: str | None = None) -> tuple[pd.DataFrame, str]:
         SourceCandidate(
             vendor="eastmoney",
             region="cn",
-            fetcher=lambda: ak.bond_cb_list_em(),
+            fetcher=lambda: call_ak(ak, "bond_cb_list_em", "bond_zh_cov"),
         ),
         SourceCandidate(
             vendor="ths",
@@ -95,7 +96,7 @@ def _query_history(symbol: str, start_date: str, end_date: str, period: str) -> 
     """
     code = _normalize_cb_code(symbol)
     if period == "daily":
-        df = ak.bond_cb_daily_sina(symbol=code)
+        df = call_ak(ak, "bond_cb_daily_sina", "bond_zh_hs_cov_daily", symbol=code)
         if df.empty:
             raise ValueError(f"No daily history for {symbol}")
         df = df.copy()
@@ -103,7 +104,17 @@ def _query_history(symbol: str, start_date: str, end_date: str, period: str) -> 
         return df[(df["date"] >= start_date) & (df["date"] <= end_date)].copy()
     elif period == "min":
         guard_preflight_minute_span("5", start_date, end_date)
-        df = ak.bond_cb_hist_min_em(
+        df = call_ak(
+            ak,
+            "bond_cb_hist_min_em",
+            "bond_zh_hs_cov_min",
+            legacy_kwargs_fn=lambda kw: {
+                "symbol": kw["symbol"],
+                "period": "5",
+                "start_date": kw["start_date"],
+                "end_date": kw["end_date"],
+            },
+            adapt_signature=True,
             symbol=code,
             start_date=f"{start_date} 00:00:00",
             end_date=f"{end_date} 23:59:59",
@@ -130,7 +141,7 @@ def _resolve_stock_code_from_cb(bond_code: str) -> tuple[str, str] | None:
         # 非转债代码(如企业债/银行间债)无法解析正股 → 视为非上市发行人
         return None
     plain_code = re.sub(r"^(sh|sz)", "", code)
-    df = ak.bond_cb_list_em()
+    df = call_ak(ak, "bond_cb_list_em", "bond_zh_cov")
     if df.empty:
         return None
     row = df[df["债券代码"].astype(str) == plain_code]
@@ -169,7 +180,14 @@ def _query_issuer_finance(
                 sc = f"sh{sc}" if sc.startswith("6") else f"sz{sc}"
             else:
                 raise ValueError(f"Invalid stock_code: {stock_code}")
-        df = ak.stock_financial_report_sina(symbol=sc, indicator=report_type)
+        df = call_ak(
+            ak,
+            "stock_financial_report_sina",
+            adapt_signature=True,
+            legacy_kwargs_fn=lambda kw: {"stock": kw["symbol"], "symbol": kw["indicator"]},
+            symbol=sc,
+            indicator=report_type,
+        )
         if df.empty:
             raise ValueError(f"No financial data for stock {stock_code}")
         return df
@@ -177,7 +195,14 @@ def _query_issuer_finance(
     if resolved is None:
         return _build_nonlisted_hint(bond_code or "未知发行人")
     stock_code_resolved, issuer_name = resolved
-    df = ak.stock_financial_report_sina(symbol=stock_code_resolved, indicator=report_type)
+    df = call_ak(
+        ak,
+        "stock_financial_report_sina",
+        adapt_signature=True,
+        legacy_kwargs_fn=lambda kw: {"stock": kw["symbol"], "symbol": kw["indicator"]},
+        symbol=stock_code_resolved,
+        indicator=report_type,
+    )
     if df.empty:
         return _build_nonlisted_hint(issuer_name)
     return df

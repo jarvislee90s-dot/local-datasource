@@ -28,6 +28,7 @@ def format_csv_output(
     file_path: str,
     preview_rows: int = 5,
     source_label: str | None = None,
+    warning: str | None = None,
 ) -> tuple[str, str]:
     """把 DataFrame 输出为 CSV，并返回文件路径与预览文本。
 
@@ -36,6 +37,7 @@ def format_csv_output(
         file_path: 目标 CSV 路径
         preview_rows: 预览行数，默认 5 行（轻量结果 <=20 行且 <=12 列时自动展示全表）
         source_label: 可选的数据源标注，非空时在摘要中追加 Source 信息
+        warning: 可选的告警文本，非空时在摘要顶部输出 Warning 行
 
     返回:
         (file_path, 包含行数、列数、日期范围和预览的文本摘要)
@@ -53,5 +55,9 @@ def format_csv_output(
     date_range = _extract_date_range(df)
     range_line = f"\nDate range: {date_range}" if date_range else ""
     source_part = f", Source: {source_label}" if source_label else ""
-    summary = f"CSV written to {file_path}\nRows: {len(df)}, Columns: {len(df.columns)}{source_part}{range_line}\nPreview:\n{preview}"
+    warn_prefix = ""
+    if warning and str(warning).strip():
+        w = str(warning).strip()
+        warn_prefix = f"{w}\n" if w.startswith("Warning:") else f"Warning: {w}\n"
+    summary = f"{warn_prefix}CSV written to {file_path}\nRows: {len(df)}, Columns: {len(df.columns)}{source_part}{range_line}\nPreview:\n{preview}"
     return file_path, summary

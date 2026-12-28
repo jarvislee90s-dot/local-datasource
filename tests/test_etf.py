@@ -337,3 +337,61 @@ def test_query_etf_daily_510300_integration():
         assert "Rows:" in summary
     finally:
         os.unlink(path)
+
+
+def test_etf_nav_scale_and_premium(monkeypatch, tmp_path):
+    from local_datasource.providers import etf
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+
+    def fake_nav(symbol, indicator):
+        if indicator == "单位净值走势":
+            return pd.DataFrame({"净值日期": ["2026-12-24", "2026-12-25"], "单位净值": [4.0, 4.1]})
+        return pd.DataFrame({"净值日期": ["2026-12-24", "2026-12-25"], "累计净值": [5.0, 5.1]})
+
+    monkeypatch.setattr(etf.ak, "fund_open_fund_info_em", fake_nav)
+    monkeypatch.setattr(
+        etf.ak,
+        "fund_etf_hist_sina",
+        lambda symbol: pd.DataFrame({
+            "date": ["2026-12-24", "2026-12-25"],
+            "open": [4.0, 4.1], "high": [4.1, 4.2], "low": [3.9, 4.0],
+            "close": [4.04, 4.059], "volume": [1000, 1200],
+        }),
+    )
+
+    nav_path, _ = query_etf(symbol="510300", kind="nav", file_path=str(tmp_path / "nav.csv"))
+    assert list(pd.read_csv(nav_path).columns) == ["date", "nav", "acc_nav"]
+
+    prem_path, _ = query_etf(symbol="510300", kind="premium", file_path=str(tmp_path / "prem.csv"))
+    prem = pd.read_csv(prem_path)
+    assert prem.loc[0, "premium_rate"] == pytest.approx((4.04 - 4.0) / 4.0)
+    assert prem.loc[1, "premium_rate"] == pytest.approx((4.059 - 4.1) / 4.1)
+
+    sz_calls = []
+    monkeypatch.setattr(
+        etf.ak,
+        "fund_scale_daily_szse",
+        lambda start_date, end_date, symbol="ETF": (
+            sz_calls.append((start_date, end_date)),
+            pd.DataFrame({"日期": [start_date], "基金代码": ["159915"], "基金简称": ["创业板ETF"], "基金份额": [1000000]}),
+        )[1],
+    )
+    sz_path, _ = query_etf(
+        symbol="159915", kind="scale", start_date="2025-01-01", end_date="2025-12-31",
+        file_path=str(tmp_path / "sz_scale.csv"),
+    )
+    assert len(sz_calls) >= 2
+    assert len(pd.read_csv(sz_path)) >= 2
+
+    with pytest.raises(ValueError, match="60"):
+        query_etf(
+            symbol="510300", kind="scale", start_date="2026-01-01", end_date="2026-06-01",
+            file_path=str(tmp_path / "sh_too_long.csv"),
+        )
+    with pytest.raises(ValueError, match="不能晚于"):
+        query_etf(
+            symbol="510300", kind="nav", start_date="2026-12-25", end_date="2026-12-20",
+            file_path=str(tmp_path / "inv.csv"),
+        )

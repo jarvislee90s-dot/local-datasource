@@ -31,6 +31,7 @@ EXPECTED_TOOL_NAMES = [
     "query_etf",
     "query_options",
     "query_us_options",
+    "query_cn_meta",
     "query_global_rates",
     "query_fx",
     "query_spot",

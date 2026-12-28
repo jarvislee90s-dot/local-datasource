@@ -49,6 +49,7 @@ class RoutingConfig:
     cooldown_steps: list[int] = field(default_factory=lambda: [180, 600, 1800])
     timeout_seconds: float = 15.0
     security_status_file: str | None = None
+    allow_partial: bool = False
 
 
 @dataclass

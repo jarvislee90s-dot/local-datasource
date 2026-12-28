@@ -840,3 +840,122 @@ def test_real_yfinance_download_ctx_errors_rate_limit_vs_empty(monkeypatch):
     assert res_b.fallback_from == "yahoo"
     assert router_b.is_in_cooldown("yahoo") is False
 
+
+
+def test_router_attribute_error_switches_without_cooling_vendor() -> None:
+    from local_datasource.providers.ak_compat import AkshareCompatError
+
+    clock = FakeClock(1000.0)
+    router = SourceRouter(RoutingConfig(timeout_seconds=5.0, cooldown_steps=[180]), clock=clock)
+    res = router.fetch(
+        "futures_min",
+        [
+            SourceCandidate(
+                vendor="sina",
+                region="cn",
+                fetcher=lambda: (_ for _ in ()).throw(AkshareCompatError("missing attr")),
+            ),
+            SourceCandidate(vendor="eastmoney", region="cn", fetcher=lambda: _sample_df("em")),
+        ],
+    )
+    assert res.source == "eastmoney"
+    assert res.fallback_from == "sina"
+    assert router.is_in_cooldown("sina") is False
+
+
+def test_router_stale_slot_reclaimed_prevents_permanent_deadlock() -> None:
+    import threading
+
+    clock = FakeClock(2000.0)
+    router = SourceRouter(
+        RoutingConfig(timeout_seconds=0.05, cooldown_steps=[0]),
+        clock=clock,
+        max_in_flight=1,
+        stale_slot_seconds=0.08,
+    )
+    release = threading.Event()
+    try:
+        res1 = router.fetch(
+            "stock_daily",
+            [
+                SourceCandidate(
+                    vendor="hung",
+                    region="cn",
+                    fetcher=lambda: (release.wait(timeout=1.0), _sample_df("hung"))[1],
+                ),
+                SourceCandidate(vendor="ok", region="cn", fetcher=lambda: _sample_df("ok")),
+            ],
+        )
+        assert res1.source == "ok"
+        time.sleep(0.1)
+        # 超过 stale_slot_seconds 后旧卡死槽位被回收，不永久 LocalQuotaFullError
+        res2 = router.fetch(
+            "stock_daily",
+            [SourceCandidate(vendor="hung", region="cn", fetcher=lambda: _sample_df("recovered"))],
+        )
+        assert res2.source == "hung"
+    finally:
+        release.set()
+
+
+def test_router_allow_partial_picks_widest_coverage() -> None:
+    from local_datasource.providers.common import CoverageError
+
+    router = SourceRouter(RoutingConfig(timeout_seconds=5.0, cooldown_steps=[180]))
+    narrow = pd.DataFrame({"date": ["2026-12-24", "2026-12-25"], "close": [1.0, 2.0]})
+    wide = pd.DataFrame({
+        "date": ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"],
+        "close": [1.0, 2.0, 3.0, 4.0],
+    })
+    res = router.fetch(
+        "stock_min",
+        [
+            SourceCandidate(
+                vendor="tx",
+                region="cn",
+                fetcher=lambda: (_ for _ in ()).throw(
+                    CoverageError("仅覆盖 2026-12-24 至 2026-12-25，请补数", partial_df=narrow, coverage_range="2026-12-24 ~ 2026-12-25")
+                ),
+            ),
+            SourceCandidate(
+                vendor="sina",
+                region="cn",
+                fetcher=lambda: (_ for _ in ()).throw(
+                    CoverageError("仅覆盖 2026-12-22 至 2026-12-25，请补数", partial_df=wide, coverage_range="2026-12-22 ~ 2026-12-25")
+                ),
+            ),
+        ],
+        allow_partial=True,
+    )
+    assert res.source == "sina"
+    assert len(res.df) == 4
+    assert res.warning is not None and "partial coverage" in res.warning
+
+
+def test_router_explicit_source_override_and_invalid_rejected() -> None:
+    router = SourceRouter(RoutingConfig(timeout_seconds=5.0, cooldown_steps=[180]))
+    called = []
+    cands = [
+        SourceCandidate(vendor="tencent", region="cn", fetcher=lambda: (called.append("tx"), _sample_df("tx"))[1]),
+        SourceCandidate(vendor="baostock", region="cn", fetcher=lambda: (called.append("bs"), _sample_df("bs"))[1]),
+    ]
+    res = router.fetch("stock_daily", cands, source="baostock")
+    assert res.source == "baostock"
+    assert called == ["bs"]
+    with pytest.raises(BusinessInputError, match="Unsupported source"):
+        router.fetch("stock_daily", cands, source="nonexistent")
+
+
+def test_router_candidate_use_timeout_false_bypasses_router_timeout() -> None:
+    router = SourceRouter(RoutingConfig(timeout_seconds=0.05, cooldown_steps=[180]))
+
+    def slightly_slow() -> pd.DataFrame:
+        time.sleep(0.12)
+        return _sample_df("bs")
+
+    res = router.fetch(
+        "stock_min",
+        [SourceCandidate(vendor="baostock", region="cn", fetcher=slightly_slow, use_timeout=False)],
+        use_timeout=True,
+    )
+    assert res.source == "baostock"

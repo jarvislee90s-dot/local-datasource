@@ -11,8 +11,9 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Literal
 
@@ -20,10 +21,35 @@ import akshare as ak
 import pandas as pd
 import requests
 
+from local_datasource.config import load_config
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
+from local_datasource.providers.common import filter_by_date
+from local_datasource.providers.router import BusinessInputError
 
 
-BondKind = Literal["yield_curve", "issue_info", "credit_daily"]
+BondKind = Literal["yield_curve", "issue_info", "credit_daily", "repo"]
+
+_YIELD_CURVE_CHUNK_DAYS = 300
+_YIELD_CURVE_RETRY_SLEEP = 1.0
+_REPO_FIXING_CHUNK_DAYS = 28
+_REPO_BLTN_MAX_DAYS = 60
+_CM_PR_BLTN_URL = "https://www.chinamoney.com.cn/ags/ms/cm-u-dlrp/PrDlyBltn"
+_CM_PR_MARK_JSON = "https://www.chinamoney.com.cn/r/cms/www/chinamoney/data/currency/pr-dly-bltn-mark.json"
+_CM_PR_DR_JSON = "https://www.chinamoney.com.cn/r/cms/www/chinamoney/data/currency/pr-dly-bltn-interbank-mark.json"
+_EXCHANGE_REPO_ALIASES = {
+    "GC001": "204001",
+    "GC007": "204007",
+    "GC014": "204014",
+    "GC028": "204028",
+    "R-001": "131810",
+    "R-007": "131801",
+    "R-014": "131802",
+    "R-028": "131803",
+}
+_FR_SERIES = ("FR001", "FR007", "FR014")
+_FDR_SERIES = ("FDR001", "FDR007", "FDR014")
+_FIXING_SERIES = (*_FR_SERIES, *_FDR_SERIES)
 
 # --- 中国货币网直连(issue_info) ---
 # akshare 的 bond_info_cm 断裂根因(2026-09 实测):货币网改版后,列表接口
@@ -43,7 +69,8 @@ BondKind = Literal["yield_curve", "issue_info", "credit_daily"]
 # IPv4 绕限流。
 _CM_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36",
+    "Referer": "https://www.chinamoney.com.cn/",
 }
 _CM_DICT_URL = "https://www.chinamoney.com.cn/ags/ms/cm-u-bond-md/BondBaseInfoSearchCondition"
 _CM_LIST_URL = "https://www.chinamoney.com.cn/ags/ms/cm-u-bond-md/BondMarketInfoList2"
@@ -51,6 +78,7 @@ _CM_PAGE_SIZE = 15
 _CM_REQUEST_INTERVAL = 2.5  # 相邻请求最小间隔(秒):窗口预算摊薄,30+ 个请求 ≈ 80s
 _CM_RATE_LIMIT_BACKOFF = 240  # 421 后静默退避(秒),退避后重试一次再失败则报错
 
+_CM_LOCK = threading.Lock()
 _CM_SESSION = requests.Session()
 _CM_SESSION.headers.update(_CM_HEADERS)
 _CM_LAST_REQUEST_AT = 0.0
@@ -72,9 +100,10 @@ def _cm_throttle() -> None:
 
 
 def _cm_post(url: str, data: dict) -> requests.Response:
-    """货币网 POST(进程级单连接 keep-alive + 节流;421 判定在调用方)。"""
-    _cm_throttle()
-    return _CM_SESSION.post(url, data=data, timeout=30)
+    """货币网 POST(进程级单连接 keep-alive + 节流 + 互斥锁;421 判定在调用方)。"""
+    with _CM_LOCK:
+        _cm_throttle()
+        return _CM_SESSION.post(url, data=data, timeout=30)
 
 _CM_COLUMN_MAP = {
     "bondDefinedCode": "查询代码",
@@ -170,11 +199,12 @@ def _bond_info_cm_direct(bond_code: str = "", bond_issue: str = "") -> pd.DataFr
     """
     codes = _cm_bond_type_codes()
     cache_key = (bond_code, bond_issue)
-    cached = _CM_CACHE.get(cache_key)
-    if cached is not None:
-        ts, cached_df = cached
-        if (time.monotonic() - ts) < _CM_CACHE_TTL_SECONDS:
-            return cached_df.copy()
+    with _CM_LOCK:
+        cached = _CM_CACHE.get(cache_key)
+        if cached is not None:
+            ts, cached_df = cached
+            if (time.monotonic() - ts) < _CM_CACHE_TTL_SECONDS:
+                return cached_df.copy()
 
     failures: list[str] = []
     collected: list[dict] = []
@@ -204,7 +234,8 @@ def _bond_info_cm_direct(bond_code: str = "", bond_issue: str = "") -> pd.DataFr
     df = pd.DataFrame(collected).rename(columns=_CM_COLUMN_MAP)
     df = df.drop_duplicates(subset=["查询代码", "债券代码", "债券简称"])
     result = df[_CM_OUTPUT_COLUMNS]
-    _CM_CACHE[cache_key] = (time.monotonic(), result.copy())
+    with _CM_LOCK:
+        _CM_CACHE[cache_key] = (time.monotonic(), result.copy())
     return result
 
 
@@ -219,12 +250,55 @@ def _normalize_bond_code(code: str) -> str:
 
 
 def _query_yield_curve(start_date: str, end_date: str) -> pd.DataFrame:
-    """国债到期收益率曲线(bond_china_yield)。"""
-    start_fmt = datetime.strptime(start_date, "%Y-%m-%d").strftime("%Y%m%d")
-    end_fmt = datetime.strptime(end_date, "%Y-%m-%d").strftime("%Y%m%d")
-    df = ak.bond_china_yield(start_date=start_fmt, end_date=end_fmt)
-    if df.empty:
+    """国债到期收益率曲线(bond_china_yield)：自动按 <=300 天切片合并去重。"""
+    start_dt = datetime.strptime(start_date[:10], "%Y-%m-%d")
+    end_dt = datetime.strptime(end_date[:10], "%Y-%m-%d")
+    if start_dt > end_dt:
+        raise ValueError(f"start_date({start_date}) 不能晚于 end_date({end_date})")
+
+    frames: list[pd.DataFrame] = []
+    failed_chunks: list[str] = []
+    cursor = start_dt
+    last_exc: Exception | None = None
+    while cursor <= end_dt:
+        chunk_end = min(cursor + timedelta(days=_YIELD_CURVE_CHUNK_DAYS - 1), end_dt)
+        c_start = cursor.strftime("%Y-%m-%d")
+        c_end = chunk_end.strftime("%Y-%m-%d")
+        chunk_err: Exception | None = None
+        for attempt in range(2):
+            if attempt:
+                time.sleep(_YIELD_CURVE_RETRY_SLEEP)
+            try:
+                part = ak.bond_china_yield(
+                    start_date=cursor.strftime("%Y%m%d"),
+                    end_date=chunk_end.strftime("%Y%m%d"),
+                )
+                if part is not None and not part.empty:
+                    frames.append(part)
+                chunk_err = None
+                break
+            except Exception as exc:  # noqa: BLE001 - 单切片重试后仍失败必须显式报错，拒绝静默缺洞
+                chunk_err = exc
+        if chunk_err is not None:
+            last_exc = chunk_err
+            failed_chunks.append(f"{c_start}~{c_end}({chunk_err})")
+        cursor = chunk_end + timedelta(days=1)
+
+    if failed_chunks:
+        raise ValueError(
+            f"yield_curve 分片请求失败，拒绝返回缺洞数据 ({'; '.join(failed_chunks)})"
+        ) from last_exc
+
+    if not frames:
         raise ValueError(f"No yield curve data between {start_date} and {end_date}")
+
+    df = pd.concat(frames, ignore_index=True)
+    if "日期" in df.columns:
+        df["日期"] = pd.to_datetime(df["日期"], errors="coerce").dt.strftime("%Y-%m-%d")
+        subset = ["曲线名称", "日期"] if "曲线名称" in df.columns else ["日期"]
+        df = df.drop_duplicates(subset=subset, keep="last")
+        df = filter_by_date(df, start_date=start_date[:10], end_date=end_date[:10], date_col="日期")
+        df = df.sort_values(subset).reset_index(drop=True)
     return df
 
 
@@ -263,12 +337,200 @@ def _query_credit_daily(symbol: str, start_date: str, end_date: str) -> pd.DataF
     """信用债交易所历史日行情(bond_zh_hs_daily_sina),按日期过滤。"""
     if not re.match(r"^(sh|sz)\d+$", symbol, re.IGNORECASE):
         raise ValueError(f"credit_daily symbol must be like sh019623, got: {symbol}")
-    df = ak.bond_zh_hs_daily_sina(symbol=symbol.lower())
+    df = call_ak(ak, "bond_zh_hs_daily_sina", "bond_zh_hs_daily", symbol=symbol.lower())
     if df.empty:
         raise ValueError(f"No data returned for {symbol}")
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
     return df[(df["date"] >= start_date) & (df["date"] <= end_date)].copy()
+
+
+def _fetch_repo_fixing_df(
+    sym: str,
+    start_date: str | None,
+    end_date: str | None,
+) -> pd.DataFrame:
+    if start_date and end_date:
+        s_dt = datetime.strptime(start_date[:10], "%Y-%m-%d")
+        e_dt = datetime.strptime(end_date[:10], "%Y-%m-%d")
+        if s_dt > e_dt:
+            raise ValueError(f"start_date({start_date}) 不能晚于 end_date({end_date})")
+        frames: list[pd.DataFrame] = []
+        cursor = s_dt
+        while cursor <= e_dt:
+            chunk_end = min(cursor + timedelta(days=_REPO_FIXING_CHUNK_DAYS - 1), e_dt)
+            part = call_ak(
+                ak,
+                "interest_rate_repo_hist_cm",
+                "repo_rate_hist",
+                start_date=cursor.strftime("%Y%m%d"),
+                end_date=chunk_end.strftime("%Y%m%d"),
+            )
+            if part is not None and not part.empty:
+                frames.append(part)
+            cursor = chunk_end + timedelta(days=1)
+        if not frames:
+            raise ValueError(f"No repo fixing data between {start_date} and {end_date}")
+        df = pd.concat(frames, ignore_index=True)
+    else:
+        if sym == "FRR":
+            f1 = call_ak(ak, "interest_rate_repo_query_cm", "repo_rate_query", symbol="回购定盘利率")
+            f2 = call_ak(ak, "interest_rate_repo_query_cm", "repo_rate_query", symbol="银银间回购定盘利率")
+            f1 = f1.copy()
+            f2 = f2.copy()
+            f1["date"] = pd.to_datetime(f1["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            f2["date"] = pd.to_datetime(f2["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+            df = f1.merge(f2, on="date", how="outer")
+        elif sym.startswith("FDR"):
+            df = call_ak(ak, "interest_rate_repo_query_cm", "repo_rate_query", symbol="银银间回购定盘利率")
+        else:
+            df = call_ak(ak, "interest_rate_repo_query_cm", "repo_rate_query", symbol="回购定盘利率")
+    if df is None or df.empty:
+        raise ValueError(f"No repo fixing data for {sym}")
+    df = df.copy()
+    df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    df = filter_by_date(df, start_date=start_date, end_date=end_date, date_col="date")
+    df = df.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+    if sym in _FIXING_SERIES and sym in df.columns:
+        return df[["date", sym]].copy()
+    if sym == "FR":
+        target_series = _FR_SERIES
+    elif sym == "FDR":
+        target_series = _FDR_SERIES
+    else:
+        target_series = _FIXING_SERIES
+    keep = ["date"] + [c for c in target_series if c in df.columns]
+    if len(keep) == 1:
+        return df
+    return df[keep].copy()
+
+
+def _parse_pr_bltn_payload(payload: dict, fallback_date: str) -> pd.DataFrame:
+    data_meta = payload.get("data") or {}
+    day = str(data_meta.get("lastDate") or fallback_date)[:10]
+    recs = payload.get("records") or []
+    rows = []
+    for rec in recs:
+        rows.append({
+            "date": day,
+            "symbol": rec.get("instrmntCd"),
+            "open": pd.to_numeric(rec.get("openRepoRate"), errors="coerce"),
+            "close": pd.to_numeric(rec.get("clsngRepoRate"), errors="coerce"),
+            "weighted_avg": pd.to_numeric(rec.get("wghtdAvgRepoRate") or rec.get("wghtdAvgRate"), errors="coerce"),
+            "volume": pd.to_numeric(rec.get("trdVol") or rec.get("trdngVol"), errors="coerce"),
+        })
+    return pd.DataFrame(rows)
+
+
+def _query_repo(
+    symbol: str | None,
+    start_date: str | None,
+    end_date: str | None,
+) -> tuple[pd.DataFrame, str, str | None]:
+    sym = (symbol or "FRR").strip().upper()
+    if bool(start_date) != bool(end_date):
+        raise ValueError("start_date 与 end_date 需成对提供")
+    if start_date and end_date and start_date[:10] > end_date[:10]:
+        raise ValueError(f"start_date({start_date}) 不能晚于 end_date({end_date})")
+    timeout = float(load_config().routing.timeout_seconds)
+    eff_timeout = timeout if timeout > 0 else 15.0
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.chinamoney.com.cn/"}
+
+    # 1. 定盘利率: FRR/FR/FDR/FR001/FR007/FR014/FDR001/FDR007/FDR014
+    if sym in ("FRR", "FR", "FDR") or sym in _FIXING_SERIES:
+        return _fetch_repo_fixing_df(sym, start_date, end_date), "chinamoney", None
+
+    # 2. 银银间质押回购 DR/DR001/DR007
+    if sym in ("DR", "DR001", "DR007", "DR014"):
+        if start_date and end_date:
+            df = _fetch_repo_fixing_df("FDR", start_date, end_date)
+            warn = (
+                "ChinaMoney 公开历史接口仅提供银银间回购定盘利率（FDR001/FDR007/FDR014）；"
+                "DR 加权回购行情公报仅提供最新快照（省略起止日期可查快照）"
+            )
+            return df, "chinamoney", warn
+        resp = requests.get(_CM_PR_DR_JSON, headers=headers, timeout=eff_timeout)
+        resp.raise_for_status()
+        df = _parse_pr_bltn_payload(resp.json(), datetime.now().strftime("%Y-%m-%d"))
+        if sym != "DR" and not df.empty:
+            df = df[df["symbol"] == sym].copy()
+        if df.empty:
+            raise ValueError(f"No DR repo snapshot data for {sym}")
+        return df.reset_index(drop=True), "chinamoney", None
+
+    # 3. 银行间质押回购 R/R001/R007
+    if sym in ("R", "R001", "R007", "R014"):
+        if start_date and end_date:
+            s_dt = pd.Timestamp(start_date[:10])
+            e_dt = pd.Timestamp(end_date[:10])
+            span = (e_dt - s_dt).days
+            if span > _REPO_BLTN_MAX_DAYS:
+                raise BusinessInputError(
+                    f"银行间 R 回购公报按日拉取，单次跨度 {span} 天超过上限 {_REPO_BLTN_MAX_DAYS} 天，请缩小起止区间"
+                )
+            frames: list[pd.DataFrame] = []
+            for d in pd.date_range(s_dt, e_dt, freq="D"):
+                if d.weekday() >= 5:
+                    continue
+                d_str = d.strftime("%Y-%m-%d")
+                payload = {"lang": "cn", "indexType": "markVOList", "searchDate": d_str}
+                resp = None
+                for attempt in range(2):
+                    if attempt:
+                        time.sleep(_CM_RATE_LIMIT_BACKOFF)
+                    resp = _cm_post(_CM_PR_BLTN_URL, payload)
+                    if resp.status_code == 421:
+                        continue
+                    break
+                assert resp is not None
+                if resp.status_code == 421:
+                    raise ValueError(
+                        "货币网窗口限流(HTTP 421,按 IP 限窗口内请求数,静默数分钟可恢复)。"
+                        "已自动退避重试一次仍限流，请稍候数分钟再试或缩小区间"
+                    )
+                resp.raise_for_status()
+                part = _parse_pr_bltn_payload(resp.json(), d_str)
+                if not part.empty:
+                    frames.append(part)
+            if not frames:
+                raise ValueError(f"No R repo data for {sym} between {start_date} and {end_date}")
+            df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["date", "symbol"])
+        else:
+            resp = requests.get(_CM_PR_MARK_JSON, headers=headers, timeout=eff_timeout)
+            resp.raise_for_status()
+            df = _parse_pr_bltn_payload(resp.json(), datetime.now().strftime("%Y-%m-%d"))
+        if sym != "R" and not df.empty:
+            df = df[df["symbol"] == sym].copy()
+        if df.empty:
+            raise ValueError(f"No R repo data for {sym}")
+        return df.sort_values(["date", "symbol"]).reset_index(drop=True), "chinamoney", None
+
+    # 4. 交易所逆回购: GC001/204001/R-001/131810 等
+    code = _EXCHANGE_REPO_ALIASES.get(sym, sym)
+    if re.fullmatch(r"\d{6}", code):
+        raw = ak.bond_repo_hist_em(symbol=code)
+        if raw is None or raw.empty:
+            raise ValueError(f"No exchange repo data for {symbol} ({code})")
+        df = raw.rename(
+            columns={
+                "日期": "date",
+                "开盘": "open",
+                "最高": "high",
+                "最低": "low",
+                "收盘": "close",
+                "成交量": "volume",
+                "成交额": "amount",
+            }
+        )
+        keep = [c for c in ("date", "open", "high", "low", "close", "volume", "amount") if c in df.columns]
+        df = filter_by_date(df[keep], start_date=start_date, end_date=end_date, date_col="date")
+        if df.empty:
+            raise ValueError(f"No exchange repo data for {symbol} between {start_date} and {end_date}")
+        return df.sort_values("date").reset_index(drop=True), "eastmoney", None
+
+    raise ValueError(
+        f"Unsupported repo symbol: {symbol}(支持: FRR/FR/FDR/FR001/FR007/FDR007/DR/DR001/DR007/R/R001/R007/GC001/GC007/R-001/204001/131810)"
+    )
 
 
 def query_bond(
@@ -281,6 +543,8 @@ def query_bond(
     bond_issue: str | None = None,
 ) -> tuple[str, str]:
     """查询中国境内债券数据并输出 CSV。"""
+    source_label: str | None = None
+    warning: str | None = None
     if kind == "yield_curve":
         if not start_date or not end_date:
             raise ValueError("yield_curve requires start_date and end_date")
@@ -298,10 +562,12 @@ def query_bond(
         if not symbol or not start_date or not end_date:
             raise ValueError("credit_daily requires symbol, start_date, end_date")
         df = _query_credit_daily(symbol, start_date, end_date)
+    elif kind == "repo":
+        df, source_label, warning = _query_repo(symbol, start_date, end_date)
     else:
         raise ValueError(f"Unsupported bond kind: {kind}")
 
     if df.empty:
         raise ValueError(f"No data returned for bond kind={kind}")
 
-    return format_csv_output(df, file_path)
+    return format_csv_output(df, file_path, source_label=source_label, warning=warning)

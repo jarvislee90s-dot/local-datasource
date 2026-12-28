@@ -19,6 +19,7 @@ import yaml
 
 from local_datasource.config import load_config
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
 from local_datasource.providers.common import (
     CnDailyExpectedPlan,
     build_cn_daily_expected_plan,
@@ -41,6 +42,7 @@ from local_datasource.providers.schema import (
     to_yahoo_symbol,
 )
 from local_datasource.providers.sources import (
+    fetch_baostock_adjust_factor,
     fetch_baostock_daily,
     fetch_baostock_min,
     fetch_eastmoney_us_daily,
@@ -303,14 +305,17 @@ def _query_stock_a_min(
     file_path: str,
     freq: str,
     suspended_days: set[str] | None = None,
+    *,
+    source: str = "auto",
+    allow_partial: bool | None = None,
 ) -> tuple[str, str]:
     require_minute_range(start_date, end_date)
-    guard_preflight_minute_span(freq, start_date, end_date)
+    guard_preflight_minute_span(freq, start_date, end_date, source=source)
 
     symbol = _normalize_a_code(ticker)
     digits = _a_digits(symbol)
     bs_sym = to_baostock_symbol(symbol)
-    freq_str = str(freq).lstrip("m")
+    freq_str = str(freq).strip().lower().strip("m")
 
     def _fetch_em_min() -> pd.DataFrame:
         raw = ak.stock_zh_a_hist_min_em(
@@ -337,7 +342,7 @@ def _query_stock_a_min(
         )
 
     def _fetch_tx_min() -> pd.DataFrame:
-        raw = fetch_tencent_http_min(symbol, freq=freq_str)
+        raw = fetch_tencent_http_min(symbol, freq=freq_str, start_date=start_date, end_date=end_date)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
             raw = guard_cn_minute_slots(
                 raw, start_date, end_date, freq=freq,
@@ -389,10 +394,11 @@ def _query_stock_a_min(
             vendor="baostock",
             region="cn",
             fetcher=_fetch_bs_min,
+            use_timeout=False,
         ),
     ]
-    res = get_router().fetch("stock_a_min", candidates)
-    return format_csv_output(res.df, file_path, source_label=res.format_label())
+    res = get_router().fetch("stock_a_min", candidates, allow_partial=allow_partial, source=source)
+    return format_csv_output(res.df, file_path, source_label=res.format_label(), warning=res.warning)
 
 
 def _query_stock_a_daily(
@@ -425,6 +431,7 @@ def _query_stock_a_daily(
                 suspended_days=suspended_days,
                 verified_trading_days=verified_trading_days,
                 expected_plan=expected_plan,
+                run_coverage_guard=False,
             ),
             "stock_daily",
             transforms=[scale_volume_lots_to_shares],
@@ -434,11 +441,21 @@ def _query_stock_a_daily(
     )
 
     candidates: list[SourceCandidate | None] = [
+        tencent_candidate,
         SourceCandidate(
             vendor="sina",
             region="cn",
             fetcher=lambda: map_direct(
-                ak.stock_zh_a_hist_sina(symbol=symbol, start_date=start_fmt, end_date=end_fmt, adjust=adjust),
+                call_ak(
+                    ak,
+                    "stock_zh_a_hist_sina",
+                    "stock_zh_a_daily",
+                    serialize=True,
+                    symbol=symbol,
+                    start_date=start_fmt,
+                    end_date=end_fmt,
+                    adjust=adjust,
+                ),
                 "stock_daily",
                 start_date=start_date,
                 end_date=end_date,
@@ -448,7 +465,10 @@ def _query_stock_a_daily(
             vendor="eastmoney",
             region="cn",
             fetcher=lambda: map_transform(
-                ak.stock_zh_a_hist_em(
+                call_ak(
+                    ak,
+                    "stock_zh_a_hist_em",
+                    "stock_zh_a_hist",
                     symbol=digits,
                     period="daily",
                     start_date=start_fmt,
@@ -462,7 +482,6 @@ def _query_stock_a_daily(
                 end_date=end_date,
             ),
         ),
-        tencent_candidate,
         (
             SourceCandidate(
                 vendor="sohu",
@@ -489,10 +508,11 @@ def _query_stock_a_daily(
                 start_date=start_date,
                 end_date=end_date,
             ),
+            use_timeout=False,
         ),
     ]
     active = [c for c in candidates if c is not None]
-    if not symbol.startswith(("sh", "sz")):
+    if not symbol.startswith(("sh", "sz", "bj")):
         return active
 
     def _wrap_cn_daily_guard(cand: SourceCandidate) -> SourceCandidate:
@@ -517,6 +537,7 @@ def _query_stock_a_daily(
             region=cand.region,
             fetcher=_guarded,
             note=cand.note,
+            use_timeout=cand.use_timeout,
         )
 
     return [_wrap_cn_daily_guard(c) for c in active]
@@ -539,7 +560,7 @@ def _query_stock_hk_daily(
             vendor="sina",
             region="cn",
             fetcher=lambda: map_direct(
-                ak.stock_hk_hist_sina(symbol=symbol, adjust=em_adjust),
+                call_ak(ak, "stock_hk_hist_sina", "stock_hk_daily", symbol=symbol, adjust=em_adjust),
                 "stock_daily",
                 start_date=start_date,
                 end_date=end_date,
@@ -549,7 +570,10 @@ def _query_stock_hk_daily(
             vendor="eastmoney",
             region="cn",
             fetcher=lambda: map_transform(
-                ak.stock_hk_hist_em(
+                call_ak(
+                    ak,
+                    "stock_hk_hist_em",
+                    "stock_hk_hist",
                     symbol=symbol,
                     period="daily",
                     start_date=start_fmt,
@@ -603,7 +627,7 @@ def _query_stock_us_daily(
                 vendor="sina",
                 region="cn",
                 fetcher=lambda: map_direct(
-                    ak.stock_us_hist_sina(symbol=symbol, adjust=em_adjust),
+                    call_ak(ak, "stock_us_hist_sina", "stock_us_daily", symbol=symbol, adjust=em_adjust),
                     "stock_daily",
                     start_date=start_date,
                     end_date=end_date,
@@ -651,6 +675,22 @@ def _query_stock_us_daily(
     return [c for c in candidates if c is not None]
 
 
+def _write_adjust_factor_sidecar(
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    file_path: str,
+    adjust_factor_file: str | None,
+) -> tuple[str, int]:
+    symbol = _normalize_a_code(ticker)
+    bs_sym = to_baostock_symbol(symbol)
+    af_df = fetch_baostock_adjust_factor(bs_sym, start_date=start_date, end_date=end_date)
+    base = Path(file_path)
+    af_path = adjust_factor_file or str(base.with_name(f"{base.stem}_adjust_factor.csv"))
+    format_csv_output(af_df, af_path, source_label="baostock")
+    return af_path, len(af_df)
+
+
 def query_stock(
     ticker: str,
     market: Market,
@@ -662,6 +702,10 @@ def query_stock(
     freq: str = "1",
     listing_date: str | None = None,
     suspended_days: set[str] | None = None,
+    source: str = "auto",
+    allow_partial: bool | None = None,
+    include_adjust_factor: bool = False,
+    adjust_factor_file: str | None = None,
 ) -> tuple[str, str]:
     """查询指定市场的股票历史行情并输出 CSV。
 
@@ -676,14 +720,34 @@ def query_stock(
         freq: 分钟粒度 1/5/15/30/60,默认 1
         listing_date: 可选上市日期 ``YYYY-MM-DD``，用于放行上市前空页
         suspended_days: 可选停牌日期集合（仅 min 模式用于独立停牌证据豁免）
+        source: ``auto`` 默认 / 显式源名(如 ``tencent``/``sina``/``eastmoney``/``baostock``)
+        allow_partial: 覆盖不足时是否降级返回最宽可用数据并标注 Warning（默认读取配置，缺省 False）
+        include_adjust_factor: 是否同时输出 A 股复权因子副表 CSV（默认 False）
+        adjust_factor_file: 可选复权因子副表输出路径；指定时自动启用双表输出
     """
     validate_period(period)
+    want_af = bool(include_adjust_factor or adjust_factor_file)
+    if want_af and market != "a":
+        raise ValueError("include_adjust_factor / adjust_factor_file 仅支持 A 股(market='a')")
     if period == "min":
         if market != "a":
             raise ValueError("period=min 仅支持 A 股(腾讯源),港股/美股请用 period=daily")
-        return _query_stock_a_min(
-            ticker, start_date, end_date, file_path, freq, suspended_days=suspended_days
+        out_path, summary = _query_stock_a_min(
+            ticker,
+            start_date,
+            end_date,
+            file_path,
+            freq,
+            suspended_days=suspended_days,
+            source=source,
+            allow_partial=allow_partial,
         )
+        if want_af:
+            af_path, af_rows = _write_adjust_factor_sidecar(
+                ticker, start_date, end_date, file_path, adjust_factor_file
+            )
+            summary = f"{summary}\nAdjust factor CSV written to {af_path} ({af_rows} rows)"
+        return out_path, summary
 
     start_fmt = datetime.strptime(start_date, "%Y-%m-%d").strftime("%Y%m%d")
     end_fmt = datetime.strptime(end_date, "%Y-%m-%d").strftime("%Y%m%d")
@@ -725,8 +789,18 @@ def query_stock(
     else:
         raise ValueError(f"Unsupported market: {market}")
 
-    res = get_router().fetch(f"stock_{market}_daily", candidates)
-    return format_csv_output(res.df, file_path, source_label=res.format_label())
+    res = get_router().fetch(
+        f"stock_{market}_daily", candidates, allow_partial=allow_partial, source=source
+    )
+    out_path, summary = format_csv_output(
+        res.df, file_path, source_label=res.format_label(), warning=res.warning
+    )
+    if market == "a" and want_af:
+        af_path, af_rows = _write_adjust_factor_sidecar(
+            ticker, start_date, end_date, file_path, adjust_factor_file
+        )
+        summary = f"{summary}\nAdjust factor CSV written to {af_path} ({af_rows} rows)"
+    return out_path, summary
 
 
 def _resolve_via_sina(keyword: str) -> pd.DataFrame:

@@ -1,18 +1,19 @@
 """MCP Server 入口（mcp 2.x ``MCPServer``，stdio 传输）。
 
-注册 17 个 tool（16 个存量 tool 与 1.x build_tools() 一致，另加美股期权）：
+注册 18 个 tool（16 个存量 tool + 美股期权 + A 股元数据）：
 - ``query_stock``：A 股 / 港股 / 美股
 - ``query_yfinance``：美股/全球资产（默认 akshare，可选 yfinance；分钟线/盘前盘后/外盘自动路由）
 - ``query_worldbank``：世界银行宏观指标
 - ``query_arxiv``：arXiv 学术论文
-- ``query_bond``：中国境内债券（国债收益率曲线/信用债发行信息/交易所行情）
+- ``query_bond``：中国境内债券（国债收益率曲线/信用债发行信息/交易所行情/回购定盘）
 - ``query_convertible_bond``：可转债（一览/条款/历史K线/发行人财务）
 - ``resolve_stock_code``：股票名称（简称/全称）→ 代码候选
-- ``query_futures``：国内期货(单合约/主连行情、合约清单)
+- ``query_futures``：国内期货(单合约/主连行情、合约清单、中金所前20持仓)
 - ``query_index``：国内指数(沪深/中证系列,日线/分钟)
-- ``query_etf``：A股场内 ETF(日线/分钟)
+- ``query_etf``：A股场内 ETF(日线/分钟/净值/份额/折溢价)
 - ``query_options``：期权(ETF期权/股指期权:月份/清单/日线)
 - ``query_us_options``：美股期权(到期日清单/单到期日期权链)
+- ``query_cn_meta``：A 股元数据(复权因子/历史指数成分股/证监会行业分类)
 - ``query_global_rates``：全球利率(美债收益率曲线/美联储 EFFR/美元指数/VIX)
 - ``query_fx``：外汇(人民币中间价/中行牌价/离岸 USDCNH/交叉盘)
 - ``query_spot``：现货(上金所贵金属/生意社大宗含基差)
@@ -46,6 +47,7 @@ from local_datasource.config import load_config
 from local_datasource.providers.align import align_series as _align_series
 from local_datasource.providers.arxiv import query_arxiv as _query_arxiv
 from local_datasource.providers.bond import query_bond as _query_bond
+from local_datasource.providers.cn_meta import query_cn_meta as _query_cn_meta
 from local_datasource.providers.convertible_bond import (
     query_convertible_bond as _query_convertible_bond,
 )
@@ -116,6 +118,8 @@ def _summary_for(name: str, arguments: dict[str, Any]) -> str:
         _, summary = _query_options(**arguments)
     elif name == "query_us_options":
         _, summary = _query_us_options(**arguments)
+    elif name == "query_cn_meta":
+        _, summary = _query_cn_meta(**arguments)
     elif name == "query_global_rates":
         _, summary = _query_global_rates(**arguments)
     elif name == "query_fx":
@@ -145,25 +149,29 @@ def _safe_summary(name: str, arguments: dict[str, Any]) -> str:
         return f"Error calling {name}: {e}"
 
 
-# ---- 17 个薄工具函数:统一模式=参数注解(Annotated/Literal/Field)即 schema,
+# ---- 18 个薄工具函数:统一模式=参数注解(Annotated/Literal/Field)即 schema,
 # docstring 即工具描述(逐字取自 1.x 基线 build_tools()),函数体一行转发 _safe_summary ----
 
 
 @mcp.tool(structured_output=False)
 def query_futures(
-    symbol: Annotated[str, Field(description="Contract e.g. IM2612, main IM0, or variety IM (contracts)")],
+    symbol: Annotated[str, Field(description="Contract e.g. IM2612, main IM0, or variety IM/T/TL (contracts/positions)")],
     file_path: Annotated[str, Field(description="Output CSV file path")],
-    kind: Annotated[Literal["hist", "contracts"], Field(description="Query type")] = "hist",
+    kind: Annotated[Literal["hist", "contracts", "positions"], Field(description="Query type: hist, contracts, or positions (CFFEX top-20 member net long/short)")] = "hist",
     period: Annotated[Literal["daily", "min"], Field(description="K-line period (hist)")] = "daily",
     freq: Annotated[Literal["1", "5", "15", "30", "60"], Field(description="Minute granularity (period=min)")] = "1",
     start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD")] = None,
     end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD")] = None,
-    trade_date: Annotated[str | None, Field(description="Trade date YYYY-MM-DD (contracts, default today; DCE/GFEX 品种忽略此参数,返回当前挂牌)")] = None,
+    trade_date: Annotated[str | None, Field(description="Trade date YYYY-MM-DD (contracts/positions, default today; DCE/GFEX 品种忽略此参数,返回当前挂牌)")] = None,
+    source: Annotated[str, Field(description="Data source: auto (default) or explicit source e.g. sina")] = "auto",
+    allow_partial: Annotated[bool | None, Field(description="Return widest available data with Warning when coverage is partial (default follows config, False)")] = None,
+    detail: Annotated[bool, Field(description="Output per-member top-20 detail rows (kind=positions, default False summary)")] = False,
 ) -> str:
-    """Query China futures. Output is written to file_path as CSV. kind=hist: 单合约/主连日线全历史(主连自品种上市日或2005-01-04起,IF0特例仅2017-01-17起; period=min 约4交易日需起止日期). kind=contracts: 品种挂牌合约清单(如 IM/RB). 分钟超覆盖时明确报错并给补数指引,不静默降级."""
+    """Query China futures. Output is written to file_path as CSV. kind=hist: 单合约/主连日线全历史(主连自品种上市日或2005-01-04起,IF0特例仅2017-01-17起; period=min 约4交易日需起止日期). kind=contracts: 品种挂牌合约清单(如 IM/RB). kind=positions: 中金所(T/TL/TF/TS/IF/IH/IC/IM)前20机构持仓与净多空(直连官方GBK CSV,跨度≤90天). 分钟超覆盖默认报错并给补数指引,传 allow_partial=true 可返回可用数据并标 Warning."""
     return _safe_summary("query_futures", {
         "symbol": symbol, "file_path": file_path, "kind": kind, "period": period,
         "freq": freq, "start_date": start_date, "end_date": end_date, "trade_date": trade_date,
+        "source": source, "allow_partial": allow_partial, "detail": detail,
     })
 
 
@@ -177,13 +185,14 @@ def query_yfinance(
     use_yfinance: Annotated[bool | None, Field(description="Use yfinance instead of akshare")] = None,
     interval: Annotated[Literal["1m", "5m", "15m", "30m", "60m", "1h", "1d"], Field(description="K-line interval; minute intervals auto-route to yfinance (1m ~7d, 5/15/30m ~60d, 60m ~730d free depth)")] = "1d",
     prepost: Annotated[bool, Field(description="Include pre/post market hours; auto-routes to yfinance")] = False,
+    allow_partial: Annotated[bool | None, Field(description="Clamp minute range to Yahoo free depth with Warning when partial (default follows config, False)")] = None,
 ) -> str:
     """Query historical prices for US/global tickers. Defaults to akshare (free, no key); set use_yfinance=true to fall back to Yahoo Finance. Minute intervals, prepost=true, and futures/FX/index tickers (=F, =X, ^) auto-route to Yahoo Finance.
-    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
+    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5m≤60天、15/30m≤180天、60m≤730天）；内置免 key 多源自动切换。"""
     return _safe_summary("query_yfinance", {
         "ticker": ticker, "file_path": file_path, "period": period,
         "start_date": start_date, "end_date": end_date, "use_yfinance": use_yfinance,
-        "interval": interval, "prepost": prepost,
+        "interval": interval, "prepost": prepost, "allow_partial": allow_partial,
     })
 
 
@@ -228,12 +237,18 @@ def query_stock(
     adjust: Annotated[Literal["qfq", "hfq", "none"], Field(description="Adjustment type")] = "qfq",
     period: Annotated[Literal["daily", "min"], Field(description="K-line period (min: A-share only)")] = "daily",
     freq: Annotated[Literal["1", "5", "15", "30", "60"], Field(description="Minute granularity (period=min)")] = "1",
+    source: Annotated[str, Field(description="Data source: auto (default) or explicit source e.g. tencent/sina/eastmoney/baostock")] = "auto",
+    allow_partial: Annotated[bool | None, Field(description="Return widest available data with Warning when coverage is partial (default follows config, False)")] = None,
+    include_adjust_factor: Annotated[bool, Field(description="Also write A-share adjust factor sidecar CSV (default False)")] = False,
+    adjust_factor_file: Annotated[str | None, Field(description="Optional adjust factor CSV output path (implies include_adjust_factor)")] = None,
 ) -> str:
     """Query historical stock prices for A-share, Hong Kong, or US markets. Output is written to file_path as CSV.
-    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
+    未指明频率时默认日线；A 股日线默认优先腾讯 HTTP；分钟线默认上限（1m≤10天、5m≤60天、15/30m≤180天、60m≤730天），显式 source='baostock' 支持多年 5/15/30/60m。"""
     return _safe_summary("query_stock", {
         "ticker": ticker, "market": market, "start_date": start_date, "end_date": end_date,
         "file_path": file_path, "adjust": adjust, "period": period, "freq": freq,
+        "source": source, "allow_partial": allow_partial,
+        "include_adjust_factor": include_adjust_factor, "adjust_factor_file": adjust_factor_file,
     })
 
 
@@ -267,15 +282,15 @@ def query_arxiv(
 
 @mcp.tool(structured_output=False)
 def query_bond(
-    kind: Annotated[Literal["yield_curve", "issue_info", "credit_daily"], Field(description="Query type")],
+    kind: Annotated[Literal["yield_curve", "issue_info", "credit_daily", "repo"], Field(description="Query type")],
     file_path: Annotated[str, Field(description="Output CSV file path")],
-    start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD (yield_curve/credit_daily)")] = None,
-    end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD (yield_curve/credit_daily)")] = None,
+    start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD (yield_curve/credit_daily/repo)")] = None,
+    end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD (yield_curve/credit_daily/repo)")] = None,
     bond_code: Annotated[str | None, Field(description="Bond code e.g. 2180495.IB or 2180495 (issue_info, mutually exclusive with bond_issue)")] = None,
     bond_issue: Annotated[str | None, Field(description="Issuer name e.g. 成都东方广益 (issue_info, returns latest bond by issue date, mutually exclusive with bond_code)")] = None,
-    symbol: Annotated[str | None, Field(description="Exchange bond symbol e.g. sh019623 (credit_daily)")] = None,
+    symbol: Annotated[str | None, Field(description="Bond symbol e.g. sh019623 (credit_daily) or repo code FRR/FR/FDR/FR007/FDR007/DR/DR001/DR007/R/GC001/204001/R-001 (repo)")] = None,
 ) -> str:
-    """Query China onshore bonds. Output is written to file_path as CSV. kind=yield_curve: 国债到期收益率曲线 (bond_china_yield). kind=issue_info: 信用债发行信息含评级 (bond_info_cm). kind=credit_daily: 信用债交易所日行情 (bond_zh_hs_daily_sina). 已知限制(akshare免费层无): 中债估值YTM/全价、赎回回售条款详情、剩余期限、城投发行人财务。"""
+    """Query China onshore bonds. Output is written to file_path as CSV. kind=yield_curve: 国债到期收益率曲线(自动≤300天切片合并). kind=issue_info: 信用债发行信息含评级 (bond_info_cm). kind=credit_daily: 信用债交易所日行情 (bond_zh_hs_daily_sina). kind=repo: 银行间/交易所回购与定盘(FRR/FR/FDR/FR007/DR001/DR007/R/GC001/204001/R-001,定盘自动≤28天切片). 已知限制(akshare免费层无): 中债估值YTM/全价、赎回回售条款详情、剩余期限、城投发行人财务。"""
     return _safe_summary("query_bond", {
         "kind": kind, "file_path": file_path, "start_date": start_date, "end_date": end_date,
         "bond_code": bond_code, "bond_issue": bond_issue, "symbol": symbol,
@@ -323,12 +338,14 @@ def query_index(
     freq: Annotated[Literal["1", "5", "15", "30", "60"], Field(description="Minute granularity (period=min)")] = "1",
     start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD")] = None,
     end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD")] = None,
+    source: Annotated[str, Field(description="Data source: auto (default) or explicit source e.g. sina/eastmoney/tencent")] = "auto",
+    allow_partial: Annotated[bool | None, Field(description="Return widest available data with Warning when coverage is partial (default follows config, False)")] = None,
 ) -> str:
-    """Query China indices. Output is written to file_path as CSV. 000xxx/399xxx 走新浪(日线自2014起); 930xxx/950xxx 中证系列走官网(慢约10秒). period=min 仅沪深指数(腾讯源约8交易日). 分钟超覆盖时明确报错并给补数指引.
-    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
+    """Query China indices. Output is written to file_path as CSV. 000xxx/399xxx 走新浪(日线自2014起); 930xxx/950xxx 中证系列走官网(慢约10秒). period=min 仅沪深指数(多源路由). 分钟超覆盖默认报错并给补数指引,传 allow_partial=true 可返回可用数据并标 Warning.
+    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5m≤60天、15/30m≤180天、60m≤730天）；内置免 key 多源自动切换。"""
     return _safe_summary("query_index", {
         "symbol": symbol, "file_path": file_path, "period": period, "freq": freq,
-        "start_date": start_date, "end_date": end_date,
+        "start_date": start_date, "end_date": end_date, "source": source, "allow_partial": allow_partial,
     })
 
 
@@ -336,16 +353,20 @@ def query_index(
 def query_etf(
     symbol: Annotated[str, Field(description="ETF code e.g. 510300 or sh510300")],
     file_path: Annotated[str, Field(description="Output CSV file path")],
-    period: Annotated[Literal["daily", "min"], Field(description="K-line period")] = "daily",
+    period: Annotated[Literal["daily", "min"], Field(description="K-line period (kind=hist)")] = "daily",
     freq: Annotated[Literal["1", "5", "15", "30", "60"], Field(description="Minute granularity (period=min)")] = "1",
     start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD")] = None,
     end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD")] = None,
+    kind: Annotated[Literal["hist", "nav", "scale", "premium"], Field(description="Query type: hist (default), nav (unit/acc NAV), scale (daily shares), premium (close vs NAV)")] = "hist",
+    source: Annotated[str, Field(description="Data source: auto (default) or explicit source e.g. sina/eastmoney/tencent")] = "auto",
+    allow_partial: Annotated[bool | None, Field(description="Return widest available data with Warning when coverage is partial (default follows config, False)")] = None,
 ) -> str:
-    """Query China onshore-listed ETF. Output is written to file_path as CSV. daily 自约2012年起(新浪,无复权返回原始价); min 腾讯源约8交易日. 分钟超覆盖时明确报错并给补数指引.
-    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5/15/30m≤60天、60m≤180天）；内置免 key 多源自动切换。"""
+    """Query China onshore-listed ETF. Output is written to file_path as CSV. kind=hist: 日线自约2012年起(无复权原始价)/分钟多源路由; kind=nav: 单位与累计净值; kind=scale: 每日份额(深市自动6个月切片,沪市≤60天); kind=premium: 精确折溢价率. 分钟超覆盖默认报错,传 allow_partial=true 可降级返回并标 Warning.
+    未指明频率时默认日线；短周期日内分析用分钟线（1m≤10天、5m≤60天、15/30m≤180天、60m≤730天）；内置免 key 多源自动切换。"""
     return _safe_summary("query_etf", {
         "symbol": symbol, "file_path": file_path, "period": period, "freq": freq,
-        "start_date": start_date, "end_date": end_date,
+        "start_date": start_date, "end_date": end_date, "kind": kind,
+        "source": source, "allow_partial": allow_partial,
     })
 
 
@@ -383,6 +404,22 @@ def query_us_options(
 
 
 @mcp.tool(structured_output=False)
+def query_cn_meta(
+    kind: Annotated[Literal["adjust_factor", "hs300_cons", "zz500_cons", "sz50_cons", "industry"], Field(description="Metadata type")],
+    file_path: Annotated[str, Field(description="Output CSV file path")],
+    ticker: Annotated[str | None, Field(description="A-share stock code e.g. 600519 (required for adjust_factor; optional filter for industry)")] = None,
+    date: Annotated[str | None, Field(description="Snapshot date YYYY-MM-DD (for constituents/industry)")] = None,
+    start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD (adjust_factor)")] = None,
+    end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD (adjust_factor)")] = None,
+) -> str:
+    """Query A-share metadata via Baostock (isolated subprocess with hard timeout) with csindex fallback for latest constituents. Output is written to file_path as CSV. kind=adjust_factor: 复权因子; kind=hs300_cons/zz500_cons/sz50_cons: 历史指数成分股; kind=industry: 证监会行业分类."""
+    return _safe_summary("query_cn_meta", {
+        "kind": kind, "file_path": file_path, "ticker": ticker,
+        "date": date, "start_date": start_date, "end_date": end_date,
+    })
+
+
+@mcp.tool(structured_output=False)
 def query_global_rates(
     kind: Annotated[Literal["us_treasury", "fed_rate", "dxy", "vix"], Field(description="Query type")],
     file_path: Annotated[str, Field(description="Output CSV file path")],
@@ -390,7 +427,7 @@ def query_global_rates(
     end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD")] = None,
     tenure: Annotated[Literal["all", "2y", "5y", "10y", "30y", "1m", "3m", "4m", "6m", "1y", "7y", "20y"] | None, Field(description="Treasury tenure (us_treasury only, default all)")] = None,
 ) -> str:
-    """Query global rates for backtesting. Output is written to file_path as CSV. kind=us_treasury: 美债收益率(2/5/10/30Y 及 10Y-2Y 利差,1990 起;tenure 选期限,短端期限仅近 1000 交易日). kind=fed_rate: 美联储 EFFR 日频有效联邦基金利率(纽约联储 API,2000-07 起). kind=dxy: 美元指数(东财失败自动回退 Yahoo). kind=vix: VIX 波动率指数(CBOE 直连,1990 起)."""
+    """Query global rates for backtesting. Output is written to file_path as CSV. kind=us_treasury: 美债收益率(2/5/10/30Y 及 10Y-2Y 利差,1990 起;tenure 选期限,短端期限仅近 1000 交易日). kind=fed_rate: 美联储 EFFR(纽约联储→FRED→国内FOMC目标利率兜底并标口径告警). kind=dxy: 美元指数(东财→新浪DINIW→Yahoo→Stooq). kind=vix: VIX 波动率指数(CBOE→Yahoo)."""
     return _safe_summary("query_global_rates", {
         "kind": kind, "file_path": file_path, "start_date": start_date,
         "end_date": end_date, "tenure": tenure,
@@ -407,7 +444,7 @@ def query_fx(
     start_date: Annotated[str | None, Field(description="Start date YYYY-MM-DD (required for bochina)")] = None,
     end_date: Annotated[str | None, Field(description="End date YYYY-MM-DD (required for bochina)")] = None,
 ) -> str:
-    """Query FX rates. Output is written to file_path as CSV. kind=mid: 央行人民币中间价(单位为 100 外币,自 1994 起;currency 过滤币种如 usd,eur). kind=bochina: 中行牌价(约 2012 起,symbol 用币种中文名如 美元;起止日期必填,长区间分页拉取较慢). kind=usdcnh: 离岸人民币 USDCNH 日线(Yahoo). kind=cross: 交叉盘日线,pair 如 EUR/USD(Yahoo,不可达时明确报错)."""
+    """Query FX rates. Output is written to file_path as CSV. kind=mid: 央行人民币中间价(单位为 100 外币,自 1994 起;currency 过滤币种如 usd,eur). kind=bochina: 中行牌价(约 2012 起,symbol 用币种中文名如 美元;起止日期必填,长区间分页拉取较慢). kind=usdcnh: 离岸人民币 USDCNH 日线(Yahoo→新浪→东财→Stooq). kind=cross: 交叉盘日线,pair 如 EUR/USD(Yahoo→新浪→东财→Stooq)."""
     return _safe_summary("query_fx", {
         "kind": kind, "file_path": file_path, "currency": currency, "symbol": symbol,
         "pair": pair, "start_date": start_date, "end_date": end_date,

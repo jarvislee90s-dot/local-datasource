@@ -68,10 +68,10 @@ def test_initialize_returns_server_info(probe):
     assert resp["result"]["serverInfo"]["name"] == "local-datasource"
 
 
-def test_tools_list_has_17(probe):
+def test_tools_list_has_18(probe):
     _handshake(probe)
     resp = probe.request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert len({t["name"] for t in resp["result"]["tools"]}) == 17
+    assert len({t["name"] for t in resp["result"]["tools"]}) == 18
 
 
 def test_tools_call_returns_csv_preview(probe, tmp_path):

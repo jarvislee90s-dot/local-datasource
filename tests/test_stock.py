@@ -166,6 +166,7 @@ def test_query_stock_a_daily_falls_back_to_eastmoney_when_sina_fails(monkeypatch
         "最低": [1495.0, 1508.0],
         "成交量": [100, 200],
     })
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("429")))
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", _fail_sina)
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", lambda **kwargs: em_df.copy())
 
@@ -309,7 +310,7 @@ def test_query_stock_a_daily_tencent_fallback_volume_is_shares(monkeypatch, tmp_
         "600519", market="a", start_date="2026-01-05", end_date="2026-01-05",
         file_path=str(out_path), adjust="none",
     )
-    assert "Source: tencent (fallback)" in summary
+    assert "Source: tencent" in summary
     df = pd.read_csv(file_path)
     assert df["volume"].iloc[0] == 1500
 
@@ -321,6 +322,7 @@ def test_query_stock_a_daily_eastmoney_scales_volume_and_turnover(monkeypatch, t
 
     get_router().reset()
 
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("429")))
     monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kwargs: (_ for _ in ()).throw(ConnectionError("429")))
     em_df = pd.DataFrame({
         "日期": ["2026-01-05"],
@@ -577,7 +579,7 @@ def test_query_stock_a_qfq_uses_tencent_http_qfqday_not_unadjusted_day(monkeypat
         "600519", market="a", start_date="2026-01-05", end_date="2026-01-05",
         file_path=str(out_path), adjust="qfq",
     )
-    assert "Source: tencent (fallback)" in summary
+    assert "Source: tencent" in summary
     df = pd.read_csv(file_path)
     assert df["close"].iloc[0] == pytest.approx(70.0)
     assert df["volume"].iloc[0] == 10000
@@ -1125,7 +1127,7 @@ def test_query_stock_cambricon_pre_ipo_empty_page_allowed(monkeypatch, tmp_path)
         "688256", market="a", start_date="2018-01-01", end_date="2022-12-31",
         file_path=str(out_path), adjust="qfq", listing_date="2020-07-20",
     )
-    assert "Source: tencent (fallback)" in summary
+    assert "Source: tencent" in summary
     df = pd.read_csv(file_path)
     assert df["date"].tolist() == ["2020-07-20", "2022-01-04"]
     assert df["close"].tolist() == [212.4, 96.0]
@@ -1493,7 +1495,7 @@ def test_query_stock_tencent_effective_window_multi_and_single_segment(monkeypat
         "688256", market="a", start_date="2018-01-01", end_date="2022-12-31",
         file_path=str(multi_path), adjust="qfq", listing_date="2020-07-20",
     )
-    assert "Source: tencent (fallback)" in summary_multi
+    assert "Source: tencent" in summary_multi
     assert len(calls_multi) == 2
     assert calls_multi[0].split(",")[2] == "2020-07-20"
     assert not any("2018-" in c or "2019-" in c for c in calls_multi)
@@ -1525,7 +1527,7 @@ def test_query_stock_tencent_effective_window_multi_and_single_segment(monkeypat
         "688256", market="a", start_date="2020-07-17", end_date="2020-07-21",
         file_path=str(single_path), adjust="qfq", listing_date="2020-07-20",
     )
-    assert "Source: tencent (fallback)" in summary_single
+    assert "Source: tencent" in summary_single
     assert len(calls_single) == 1
     assert calls_single[0].split(",")[2] == "2020-07-20"
     df_single = pd.read_csv(single_path)
@@ -1631,7 +1633,7 @@ def test_server_query_stock_trusted_listing_date_evidence_vs_no_evidence(monkeyp
         ticker="688256", market="a", start_date="2018-01-01", end_date="2022-12-31",
         file_path=str(out_688256), adjust="qfq",
     )
-    assert "Source: tencent (fallback)" in summary_688256
+    assert "Source: tencent" in summary_688256
     assert len(calls_688256) == 2
     assert calls_688256[0].split(",")[2] == "2020-07-20"
     df_688256 = pd.read_csv(out_688256)
@@ -2044,7 +2046,7 @@ def test_query_stock_a_daily_tencent_first_last_missing_vs_complete_page(monkeyp
         file_path=str(ok_path), adjust="qfq",
     )
     assert len(bs_calls) == 2
-    assert "Source: tencent (fallback)" in s3
+    assert "Source: tencent" in s3
     assert len(pd.read_csv(ok_path)) == 3
 
 
@@ -2084,7 +2086,7 @@ def test_query_stock_a_daily_holiday_and_suspended_days_no_false_positive(monkey
         file_path=str(oct_path), adjust="qfq",
     )
     assert len(bs_calls) == 0
-    assert "Source: tencent (fallback)" in s_oct
+    assert "Source: tencent" in s_oct
     assert pd.read_csv(oct_path)["date"].tolist() == ["2026-10-08"]
 
     # 2) 2026-12-07 ~ 2026-12-09 缺 8 日但传入独立证据 suspended_days={'2026-12-08'} -> 正常通过不切源
@@ -2113,7 +2115,7 @@ def test_query_stock_a_daily_holiday_and_suspended_days_no_false_positive(monkey
         file_path=str(susp_path), adjust="qfq", suspended_days={"2026-12-08"},
     )
     assert len(bs_calls) == 0
-    assert "Source: tencent (fallback)" in s_susp
+    assert "Source: tencent" in s_susp
     assert pd.read_csv(susp_path)["date"].tolist() == ["2026-12-07", "2026-12-09"]
 
 
@@ -2485,7 +2487,7 @@ def test_p1_mcp_000016_strips_full_day_halt_dirty_bar_sina_tencent_baostock(monk
         file_path=str(tencent_csv), adjust="qfq",
     )
     assert "Rows: 2" in s_tencent
-    assert "Source: tencent (fallback)" in s_tencent
+    assert "Source: tencent" in s_tencent
     df_tencent = pd.read_csv(tencent_csv)
     assert df_tencent["date"].tolist() == ["2026-08-21", "2026-08-28"]
     assert "2026-08-24" not in df_tencent["date"].tolist()
@@ -2555,7 +2557,7 @@ def test_p1_mcp_000016_halt_dirty_bar_and_missing_resumption_switches_or_no_csv(
     )
     assert len(tencent_calls) == 1
     assert "Rows: 2" in s_ok
-    assert "Source: tencent (fallback)" in s_ok
+    assert "Source: tencent" in s_ok
     df_ok = pd.read_csv(switch_csv)
     assert df_ok["date"].tolist() == ["2026-08-21", "2026-08-28"]
     assert "2026-08-24" not in df_ok["date"].tolist()
@@ -2648,7 +2650,7 @@ def test_p2_mcp_000016_april_unverified_default_then_configured_halt_and_missing
         file_path=str(csv_c1), adjust="qfq",
     )
     assert "Rows: 2" in res_c1
-    assert "Source: tencent (fallback)" in res_c1
+    assert "Source: tencent" in res_c1
     assert pd.read_csv(csv_c1)["date"].tolist() == ["2026-04-28", "2026-04-30"]
 
     # 步骤 C2：备源也缺 04-30 → 拒绝落盘（无 CSV）且不把未覆盖的 04-30 误称为已确认
@@ -2951,3 +2953,118 @@ def test_p1_mcp_stock_a_daily_unverified_year_bad_close_not_bypassed(monkeypatch
 
 
 
+
+
+def test_query_stock_post_close_pending_today_warns_instead_of_raising(monkeypatch, tmp_path):
+    from datetime import datetime as real_datetime, timedelta, timezone
+    from local_datasource.providers import common, stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    cn_tz = timezone(timedelta(hours=8))
+    monkeypatch.setattr(common, "cn_now", lambda: real_datetime(2026, 12, 28, 15, 30, 0, tzinfo=cn_tz))
+    prev_df = pd.DataFrame({
+        "date": ["2026-12-24", "2026-12-25"],
+        "open": [1500.0, 1510.0],
+        "high": [1520.0, 1530.0],
+        "low": [1490.0, 1500.0],
+        "close": [1510.0, 1520.0],
+        "volume": [1000.0, 1100.0],
+    })
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: prev_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda *a, **kw: prev_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("429")))
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("429")))
+    monkeypatch.setattr(stock, "fetch_stooq_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("429")))
+    monkeypatch.setattr(stock, "fetch_baostock_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("429")))
+
+    out = tmp_path / "post_close.csv"
+    path, summary = query_stock(
+        ticker="600519", market="a", start_date="2026-12-24", end_date="2026-12-28",
+        file_path=str(out), adjust="qfq",
+    )
+    assert "Warning:" in summary and "2026-12-28" in summary
+    assert len(pd.read_csv(path)) == 2
+
+
+def test_query_stock_include_adjust_factor_writes_dual_csv(monkeypatch, tmp_path):
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    df = pd.DataFrame({
+        "date": ["2026-01-05"],
+        "open": [1500.0], "high": [1520.0], "low": [1490.0], "close": [1510.0], "volume": [10.0],
+    })
+    af = pd.DataFrame({
+        "date": ["2025-06-20"],
+        "fore_adjust_factor": [0.98], "back_adjust_factor": [6.7], "adjust_factor": [1.03],
+    })
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: df.copy())
+    monkeypatch.setattr(stock, "fetch_baostock_adjust_factor", lambda *a, **kw: af.copy())
+
+    out = tmp_path / "600519.csv"
+    path, summary = query_stock(
+        ticker="600519", market="a", start_date="2026-01-05", end_date="2026-01-05",
+        file_path=str(out), include_adjust_factor=True,
+    )
+    expected_af = tmp_path / "600519_adjust_factor.csv"
+    assert expected_af.exists()
+    assert "Adjust factor CSV written to" in summary
+    assert len(pd.read_csv(path)) == 1
+    assert len(pd.read_csv(expected_af)) == 1
+
+
+def test_query_stock_unverified_missing_allows_partial_only_when_explicit(monkeypatch, tmp_path):
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    empty_status = tmp_path / "empty_status.yaml"
+    empty_status.write_text("a: {}\n", encoding="utf-8")
+    monkeypatch.setenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", str(empty_status))
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    sina_df = pd.DataFrame({
+        "date": ["2026-11-10", "2026-11-11", "2026-11-12"],
+        "open": [50.0, 51.0, 52.0],
+        "high": [52.0, 53.0, 54.0],
+        "low": [49.0, 50.0, 51.0],
+        "close": [51.0, 52.0, 53.0],
+        "volume": [1000.0, 1100.0, 1200.0],
+    })
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: sina_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kw: sina_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+
+    out = tmp_path / "unverified_partial.csv"
+    path, summary = query_stock(
+        ticker="688827", market="a", start_date="2026-11-09", end_date="2026-11-12",
+        file_path=str(out), adjust="qfq", allow_partial=True,
+    )
+    assert "Warning:" in summary and "partial coverage" in summary
+    assert len(pd.read_csv(path)) == 3
+
+
+def test_query_stock_non_a_rejects_adjust_factor(tmp_path):
+    with pytest.raises(ValueError, match="仅支持 A 股"):
+        query_stock(
+            ticker="AAPL", market="us", start_date="2026-01-01", end_date="2026-01-05",
+            file_path=str(tmp_path / "aapl.csv"), include_adjust_factor=True,
+        )
+
+
+def test_stock_a_daily_baostock_candidate_disables_router_timeout():
+    from local_datasource.providers import stock
+
+    cands = stock._query_stock_a_daily(
+        "600519", "2026-01-05", "2026-01-09", "20260105", "20260109", "qfq"
+    )
+    bs_cands = [c for c in cands if c.vendor == "baostock"]
+    assert len(bs_cands) == 1
+    assert bs_cands[0].use_timeout is False

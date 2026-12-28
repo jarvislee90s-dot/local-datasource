@@ -2,6 +2,25 @@
 
 本项目的显著变更记录于此。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/)，条目按功能里程碑组织。
 
+## [2026-12-28] 修复与增强：Issue #9（akshare 双版本兼容、CoverageError 容错、债市/ETF/Baostock 拓展）
+
+### 修复
+
+- **akshare 1.20.x / 1.18.x 双版本兼容层**：新增 `providers/ak_compat.py`（`call_ak` + `_SINA_V8_LOCK`），覆盖全库 ~19 处改名/改参接口；`router.py` 将 `AttributeError`/`ImportError` 归类为 `unsupported`（切源但不冷却厂商）。
+- **`CoverageError` 容错与误杀修复**：新增全链路 `allow_partial` 参数及 `routing.allow_partial` 配置（默认 `False` 保持 `quant-chart` 硬契约）；补齐 2027 年上交所/深交所官方休市日历，未核实年份不再抛 `CoverageError` 而是回退工作日并标注 `Warning`；交易日盘后当天尚未落盘（且已有部分数据）时尝试全部备选源后以 `soft_partial` 优雅降级并附 `Warning`；未收录个股（不在 `security_status.yaml`）在默认严格模式下仍拒收，仅显式开启 `allow_partial=True` 时放行并附 `Warning`；修复腾讯日线无日期 640 条误报、前导上市前空段误杀、与 `stock.py` 重复跑守卫、`bj` 遗漏及腾讯分钟写死 320 根。
+- **路由器与 Baostock 稳定性**：`router.py` 改用 wall-clock `stale_slot_seconds` 槽位回收（保留 `max_in_flight` 并发上限且杜绝永久死锁）；`baostock` 改由 `baostock_worker.py` 独立子进程执行，超时直接强杀重启重连，且分钟线 >180 天自动切片合并去重。
+- **债券 `yield_curve` 与线程安全**：`bond_china_yield` 自动按 ≤300 天切片合并去重；`bond.py` 全局 `_CM_SESSION`/`_CM_CACHE` 加 `_CM_LOCK`。
+- **CLI 工具注册**：`cli.py` 的 `TOOL_FUNCS` 补齐 `query_us_options` 与 `query_cn_meta`。
+
+### 新增
+
+- `query_bond(kind="repo")`：回购定盘（`FRR`/`FR`/`FDR` 自动 ≤28 天切片）、银银间 `DR`/`DR001`/`DR007` 快照与历史 `FDR` 提示、银行间 `R` 公报、交易所逆回购（`GC001`/`204001`/`R-001` 等）。
+- `query_futures(kind="positions")`：直连中金所官方 GBK CSV 获取 `T/TL/TF/TS/IF/IH/IC/IM` 前 20 机构持仓与净多空汇总（可选 `detail=True` 明细，单次 ≤90 天）。
+- `query_etf(kind="nav"|"scale"|"premium")`：ETF 单位/累计净值、每日份额（深市 180 天切片、沪市 ≤60 天）、精确折溢价率。
+- `query_cn_meta`（第 18 个 MCP 工具）：A 股复权因子、历史指数成分股（沪深300/中证500/上证50，最新日期可回退中证官网）、证监会行业分类；`query_stock` 支持 `include_adjust_factor` / `adjust_factor_file` 双表落盘。
+- 外盘宏观三级容灾与国内备选：`fed_rate` 为 NYFed → FRED EFFR → 东财 FOMC 目标利率（标口径降级 Warning）；`dxy` 增加新浪 `DINIW`（修正 `low`/`high` 列序）；`usdcnh`/`cross` 增加新浪与东财 `fx_hist_em`。
+- 默认优先级与护栏校准：A 股日线默认优先腾讯 HTTP；默认分钟上限校准为 `1m≤10d`、`5m≤60d`、`15/30m≤180d`、`60m≤730d`，并在 `query_stock`/`query_etf`/`query_index`/`query_futures` 暴露显式 `source` 参数（`source='baostock'` 支持多年 5/15/30/60m）。
+
 ## 2026-09-07
 - feat(mcp): 入口层迁移 mcp 2.x（依赖 `mcp>=2.0.0,<3`）——16 个工具改 `MCPServer` 高层 API 注册（签名驱动 schema，工具/参数描述逐字保留）；`_safe_summary` 统一错误包装，`CoverageError` 补数指引保证以文本到达客户端；新增 stdio 探针回归测试；providers/CLI 零改动。已知 schema 渲染差异（spec §4.4）：参数 title 字段、可选参数 anyOf 渲染、use_yfinance 缺省显示 null（实际行为不变）。
 

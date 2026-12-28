@@ -41,6 +41,7 @@ from local_datasource.cache import (
 from local_datasource.config import load_config
 from local_datasource.providers.arxiv import query_arxiv
 from local_datasource.providers.bond import query_bond
+from local_datasource.providers.cn_meta import query_cn_meta
 from local_datasource.providers.convertible_bond import query_convertible_bond
 from local_datasource.providers.etf import query_etf
 from local_datasource.providers.futures import query_futures
@@ -50,10 +51,11 @@ from local_datasource.providers.index import query_index
 from local_datasource.providers.options import query_options
 from local_datasource.providers.spot import query_spot
 from local_datasource.providers.stock import query_stock
+from local_datasource.providers.us_options import query_us_options
 from local_datasource.providers.worldbank import query_worldbank
 from local_datasource.providers.yahoo import query_yfinance
 
-# download 支持的 13 个查询工具:名字 → provider 函数。
+# download 支持的 15 个查询工具:名字 → provider 函数。
 # 模块级 dict 便于测试 monkeypatch 替换为离线 mock。
 TOOL_FUNCS: dict[str, Callable[..., tuple[str, str]]] = {
     "query_stock": query_stock,
@@ -66,6 +68,8 @@ TOOL_FUNCS: dict[str, Callable[..., tuple[str, str]]] = {
     "query_index": query_index,
     "query_etf": query_etf,
     "query_options": query_options,
+    "query_us_options": query_us_options,
+    "query_cn_meta": query_cn_meta,
     "query_global_rates": query_global_rates,
     "query_fx": query_fx,
     "query_spot": query_spot,

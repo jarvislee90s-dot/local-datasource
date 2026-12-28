@@ -222,6 +222,8 @@ def test_usdcnh_outputs_date_close(monkeypatch, tmp_path):
 def test_usdcnh_yahoo_unreachable(monkeypatch, tmp_path):
     """本机被 Yahoo 拒时 yfinance 返回空表 → 报错须含"不可达";异常路径同样含。"""
     monkeypatch.setattr(ds_common.yf, "download", lambda ticker, **kwargs: pd.DataFrame())
+    monkeypatch.setattr(fx, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
+    monkeypatch.setattr(fx.ak, "fx_hist_em", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("em blocked")))
     monkeypatch.setattr(fx, "fetch_stooq_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("stooq blocked")))
     with pytest.raises(ValueError, match="不可达"):
         query_fx(kind="usdcnh", file_path=str(tmp_path / "x.csv"))
@@ -298,6 +300,8 @@ def test_fx_usdcnh_falls_back_from_yahoo_to_stooq(monkeypatch, tmp_path):
         })
 
     monkeypatch.setattr(fx, "_query_yahoo_close", fail_yahoo)
+    monkeypatch.setattr(fx, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
+    monkeypatch.setattr(fx.ak, "fx_hist_em", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("em blocked")))
     monkeypatch.setattr(fx, "fetch_stooq_daily", fake_stooq)
 
     file_path, summary = query_fx(kind="usdcnh", file_path=str(tmp_path / "u.csv"))
@@ -323,6 +327,8 @@ def test_fx_cross_falls_back_from_yahoo_to_stooq(monkeypatch, tmp_path):
         })
 
     monkeypatch.setattr(fx, "_query_yahoo_close", fail_yahoo)
+    monkeypatch.setattr(fx, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
+    monkeypatch.setattr(fx.ak, "fx_hist_em", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("em blocked")))
     monkeypatch.setattr(fx, "fetch_stooq_daily", fake_stooq)
 
     file_path, summary = query_fx(kind="cross", file_path=str(tmp_path / "c.csv"), pair="EUR/USD")
@@ -351,3 +357,25 @@ def test_smoke_mid_since_1994():
         assert out["date"].is_monotonic_increasing
     finally:
         os.unlink(path)
+
+
+def test_fx_usdcnh_falls_back_to_sina_and_eastmoney(monkeypatch, tmp_path):
+    get_router().reset()
+    monkeypatch.setattr(fx, "_query_yahoo_close", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("YFRateLimitError")))
+    monkeypatch.setattr(
+        fx,
+        "fetch_sina_fx_daily",
+        lambda sym, s, e: pd.DataFrame({"date": ["2026-12-25"], "open": [6.68], "high": [6.69], "low": [6.67], "close": [6.685]}),
+    )
+    _, s1 = query_fx(kind="usdcnh", file_path=str(tmp_path / "u_sina.csv"))
+    assert "sina (fallback)" in s1
+
+    get_router().reset()
+    monkeypatch.setattr(fx, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina down")))
+    monkeypatch.setattr(
+        fx.ak,
+        "fx_hist_em",
+        lambda symbol: pd.DataFrame({"日期": ["2026-12-25"], "今开": [6.68], "最高": [6.69], "最低": [6.67], "最新价": [6.685]}),
+    )
+    _, s2 = query_fx(kind="usdcnh", file_path=str(tmp_path / "u_em.csv"))
+    assert "eastmoney (fallback)" in s2
