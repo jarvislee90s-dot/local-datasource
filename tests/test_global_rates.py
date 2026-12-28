@@ -256,6 +256,7 @@ def test_dxy_falls_back_to_yfinance(monkeypatch, tmp_path):
         return pd.concat([frame, nan_row])
 
     monkeypatch.setattr(gr.ak, "index_global_hist_em", em_fail)
+    monkeypatch.setattr(gr, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
     monkeypatch.setattr(ds_common.yf, "download", fake_download)
     file_path, _ = query_global_rates(kind="dxy", file_path=str(tmp_path / "d.csv"))
     assert called["em"] == 1, "应先尝试东财源"
@@ -287,6 +288,7 @@ def test_dxy_yahoo_end_day_inclusive(monkeypatch, tmp_path):
         return pd.DataFrame(data, index=idx, columns=cols)
 
     monkeypatch.setattr(gr.ak, "index_global_hist_em", em_fail)
+    monkeypatch.setattr(gr, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
     monkeypatch.setattr(ds_common.yf, "download", fake_download)
     file_path, _ = query_global_rates(
         kind="dxy", file_path=str(tmp_path / "d.csv"),
@@ -324,6 +326,7 @@ def test_dxy_date_filter(monkeypatch, tmp_path):
 def test_dxy_eastmoney_column_drift_raises(monkeypatch, tmp_path):
     drifted = _fake_em_dxy().rename(columns={"最新价": "收盘"})
     monkeypatch.setattr(gr.ak, "index_global_hist_em", lambda symbol: drifted)
+    monkeypatch.setattr(gr, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
     monkeypatch.setattr(ds_common.yf, "download", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("yahoo blocked")))
     monkeypatch.setattr(gr, "fetch_stooq_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("stooq blocked")))
     with pytest.raises(ValueError, match="列名不受支持"):
@@ -343,6 +346,7 @@ def test_dxy_all_sources_unreachable(monkeypatch, tmp_path):
         raise ConnectionError("stooq blocked")
 
     monkeypatch.setattr(gr.ak, "index_global_hist_em", em_fail)
+    monkeypatch.setattr(gr, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
     monkeypatch.setattr(ds_common.yf, "download", yf_fail)
     monkeypatch.setattr(gr, "fetch_stooq_daily", stooq_fail)
     with pytest.raises(ValueError) as excinfo:
@@ -459,6 +463,7 @@ def test_global_rates_dxy_falls_back_to_stooq(monkeypatch, tmp_path):
         })
 
     monkeypatch.setattr(gr, "_query_dxy_eastmoney", fail_em)
+    monkeypatch.setattr(gr, "fetch_sina_fx_daily", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("sina blocked")))
     monkeypatch.setattr(gr, "_query_dxy_yfinance", fail_yf)
     monkeypatch.setattr(gr, "fetch_stooq_daily", fake_stooq)
 
@@ -602,3 +607,49 @@ def test_smoke_vix():
         raise
     finally:
         os.unlink(path)
+
+
+def test_fed_rate_three_tier_failover_fred_then_fomc_warning(monkeypatch, tmp_path):
+    get_router().reset()
+    monkeypatch.setattr(gr, "_query_fed_rate_nyfed", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("reset 10054")))
+    monkeypatch.setattr(
+        gr,
+        "fetch_fred_effr",
+        lambda *a, **kw: pd.DataFrame({"date": ["2026-12-23"], "effr": [4.14]}),
+    )
+    p1, s1 = query_global_rates(kind="fed_rate", file_path=str(tmp_path / "fred.csv"))
+    assert "fred (fallback)" in s1
+    assert pd.read_csv(p1).loc[0, "effr"] == pytest.approx(4.14)
+
+    get_router().reset()
+    monkeypatch.setattr(gr, "fetch_fred_effr", lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("fred down")))
+    monkeypatch.delattr(gr.ak, "macro_bank_usa_interest_rate", raising=False)
+    monkeypatch.setattr(
+        gr,
+        "fetch_eastmoney_fomc_rate",
+        lambda *a, **kw: pd.DataFrame({"date": ["2026-12-01"], "effr": [4.25]}),
+    )
+    _, s2 = query_global_rates(kind="fed_rate", file_path=str(tmp_path / "fomc.csv"))
+    assert "Warning:" in s2 and "口径降级" in s2
+    assert "eastmoney_fomc" in s2
+
+
+def test_dxy_sina_diniw_fallback_reorders_low_high(monkeypatch, tmp_path):
+    from local_datasource.providers import sources
+
+    get_router().reset()
+    monkeypatch.setattr(gr.ak, "index_global_hist_em", lambda symbol: (_ for _ in ()).throw(ConnectionError("em down")))
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: type("R", (), {
+            "raise_for_status": lambda self: None,
+            "text": 'var _x=("2026-12-25,106.1,105.5,106.9,106.3,|2026-12-28,106.2,106.0,106.5,106.4");',
+        })(),
+    )
+    path, summary = query_global_rates(kind="dxy", file_path=str(tmp_path / "dxy_sina.csv"))
+    assert "sina (fallback)" in summary
+    df = pd.read_csv(path)
+    # 原始第 3 列 105.5 是 low，第 4 列 106.9 是 high
+    assert df.loc[0, "low"] == pytest.approx(105.5)
+    assert df.loc[0, "high"] == pytest.approx(106.9)

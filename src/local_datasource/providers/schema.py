@@ -79,9 +79,27 @@ CANONICAL_SCHEMAS: dict[str, DatasetSchema] = {
 _MINUTE_LIMIT_DAYS: dict[int, int] = {
     1: 10,
     5: 60,
-    15: 60,
-    30: 60,
-    60: 180,
+    15: 180,
+    30: 180,
+    60: 730,
+}
+
+_SOURCE_MINUTE_LIMIT_DAYS: dict[str, dict[int, int]] = {
+    "sina": {
+        1: 15,
+        5: 90,
+        15: 240,
+        30: 365,
+        60: 800,
+    },
+    "baostock": {
+        5: 3650,
+        15: 3650,
+        30: 3650,
+        60: 3650,
+    },
+    "tencent": _MINUTE_LIMIT_DAYS,
+    "eastmoney": _MINUTE_LIMIT_DAYS,
 }
 
 
@@ -106,26 +124,41 @@ def guard_preflight_minute_span(
     freq: str,
     start_date: str | None,
     end_date: str | None,
+    *,
+    source: str = "auto",
 ) -> None:
     """高频前置护栏: 在发起网络请求前拦截超出免费源合理跨度的分钟查询。"""
     if not start_date or not end_date:
         return
     freq_min = _parse_minute_freq(freq)
-    limit_days = _MINUTE_LIMIT_DAYS[freq_min]
+    src = (source or "auto").strip().lower()
+
+    if src == "baostock" and freq_min == 1:
+        from local_datasource.providers.router import BusinessInputError
+
+        raise BusinessInputError(
+            "Baostock 不支持 1 分钟线，请改用 5/15/30/60 分钟或 source='sina'"
+        )
+
+    limits = _SOURCE_MINUTE_LIMIT_DAYS.get(src, _MINUTE_LIMIT_DAYS)
+    limit_days = limits.get(freq_min, _MINUTE_LIMIT_DAYS[freq_min])
 
     start_dt = datetime.strptime(start_date[:10], "%Y-%m-%d")
     end_dt = datetime.strptime(end_date[:10], "%Y-%m-%d")
     span_days = (end_dt - start_dt).days
 
     if span_days > limit_days:
+        from local_datasource.providers.router import BusinessInputError
+
         trading_days = max(1, int(span_days * 252 / 365))
         bars_per_day = max(1, 240 // freq_min)
         est_bars = trading_days * bars_per_day
-        raise ValueError(
+        raise BusinessInputError(
             f"高频前置护栏: {freq_min} 分钟线请求跨度 {span_days} 天（估算约 {est_bars} 条），"
-            f"超过免费源单次上限 {limit_days} 天。"
-            f"请改用 period='daily' + align_series 降频分析，或缩小起止区间，"
-            f"长周期高频数据请从 Wind/终端导出补数。"
+            f"超过 source={src or 'auto'} 单次上限 {limit_days} 天。"
+            f"A 股个股 5/15/30/60 分钟多年历史可显式指定 source='baostock'，"
+            f"或改用 period='daily' + align_series 降频分析 / 缩小起止区间，"
+            f"超长高频数据请从 Wind/终端导出补数。"
         )
 
 

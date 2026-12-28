@@ -427,3 +427,8 @@ def test_live_download_global_rates_twice(tmp_path, capsys):
     second = capsys.readouterr()
     assert "SKIP query_global_rates/" in second.out
     assert "FETCH" not in second.out
+
+
+def test_cli_registers_us_options_and_cn_meta():
+    assert "query_us_options" in cli.TOOL_FUNCS
+    assert "query_cn_meta" in cli.TOOL_FUNCS

@@ -22,6 +22,7 @@ import pandas as pd
 import requests
 
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
 from local_datasource.providers.common import (
     check_kind_params,
     fetch_yahoo_daily,
@@ -30,7 +31,12 @@ from local_datasource.providers.common import (
 )
 from local_datasource.providers.router import SourceCandidate, get_router
 from local_datasource.providers.schema import map_direct
-from local_datasource.providers.sources import fetch_stooq_daily
+from local_datasource.providers.sources import (
+    fetch_eastmoney_fomc_rate,
+    fetch_fred_effr,
+    fetch_sina_fx_daily,
+    fetch_stooq_daily,
+)
 
 
 GlobalRatesKind = Literal["us_treasury", "fed_rate", "dxy", "vix"]
@@ -98,7 +104,7 @@ def _query_us_treasury(tenure: str | None, start_date: str | None, end_date: str
         )
     if tenure != "all" and tenure not in _LONG_TENURES:
         raise ValueError(f"Unsupported tenure: {tenure}, use one of {list(_VALID_TENURES)}")
-    df = ak.bond_zh_us_yield_em(start_date="19901219")
+    df = call_ak(ak, "bond_zh_us_yield_em", "bond_zh_us_rate", start_date="19901219")
     if df.empty:
         raise ValueError("No US treasury data returned by bond_zh_us_yield_em")
     keep = ["date"] + ([f"us_{tenure}"] if tenure != "all" else list(_EM_US_COLUMNS.values()))
@@ -134,7 +140,7 @@ def _http_get_text(url: str) -> str:
     return _http_get(url, "CBOE").text
 
 
-def _query_fed_rate(start_date: str | None, end_date: str | None) -> pd.DataFrame:
+def _query_fed_rate_nyfed(start_date: str | None, end_date: str | None) -> pd.DataFrame:
     """纽约联储 EFFR:按 10 年分段请求合并,输出 date, effr 升序。"""
     start = max(start_date or _EFFR_FLOOR, _EFFR_FLOOR)
     end = end_date or datetime.now().strftime("%Y-%m-%d")
@@ -163,6 +169,55 @@ def _query_fed_rate(start_date: str | None, end_date: str | None) -> pd.DataFram
     return df.sort_values("date").reset_index(drop=True)
 
 
+def _query_fed_rate_fomc_fallback(start_date: str | None, end_date: str | None) -> pd.DataFrame:
+    """海外 EFFR 源均不可达时的国内兜底：FOMC 目标利率（显著标注口径降级）。"""
+    legacy_fn = getattr(ak, "macro_bank_usa_interest_rate", None)
+    df: pd.DataFrame | None = None
+    if legacy_fn is not None:
+        raw = legacy_fn()
+        if raw is not None and not raw.empty:
+            date_col = next((c for c in ("日期", "date") if c in raw.columns), None)
+            val_col = next((c for c in ("今值", "前值", "value", "effr") if c in raw.columns), None)
+            if date_col and val_col:
+                out = pd.DataFrame({
+                    "date": pd.to_datetime(raw[date_col], errors="coerce").dt.strftime("%Y-%m-%d"),
+                    "effr": pd.to_numeric(raw[val_col], errors="coerce"),
+                }).dropna(subset=["date", "effr"]).drop_duplicates(subset=["date"])
+                out = filter_by_date(out, start_date, end_date)
+                if not out.empty:
+                    df = out.sort_values("date").reset_index(drop=True)
+    if df is None:
+        df = fetch_eastmoney_fomc_rate(start_date, end_date)
+    df.attrs["coverage_warning"] = (
+        "口径降级: 海外 EFFR 源不可达，已回退为 FOMC 目标利率（事件频，非日频 EFFR）"
+    )
+    return df
+
+
+def _query_fed_rate(start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str, str | None]:
+    """美联储利率三级容灾: NY Fed EFFR -> FRED EFFR -> 国内 FOMC 目标利率兜底。"""
+    candidates = [
+        SourceCandidate(
+            vendor="nyfed",
+            region="overseas",
+            fetcher=lambda: _query_fed_rate_nyfed(start_date, end_date),
+        ),
+        SourceCandidate(
+            vendor="fred",
+            region="overseas",
+            fetcher=lambda: fetch_fred_effr(start_date, end_date),
+        ),
+        SourceCandidate(
+            vendor="eastmoney_fomc",
+            region="cn",
+            fetcher=lambda: _query_fed_rate_fomc_fallback(start_date, end_date),
+            note="FOMC target rate, not daily EFFR",
+        ),
+    ]
+    res = get_router().fetch("fed_rate", candidates)
+    return res.df, res.format_label(), res.warning
+
+
 def _query_dxy_eastmoney() -> pd.DataFrame:
     """东财全球指数-美元指数:全量历史,输出 date/open/high/low/close。"""
     df = ak.index_global_hist_em(symbol="美元指数")
@@ -173,13 +228,23 @@ def _query_dxy_eastmoney() -> pd.DataFrame:
 
 
 def _query_dxy(start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
-    """美元指数:东财首选,Yahoo/Stooq 回退;全源失败报网络指引并保留原始异常链。"""
+    """美元指数:东财首选,新浪 DINIW / Yahoo / Stooq 回退;全源失败报网络指引并保留原始异常链。"""
     candidates = [
         SourceCandidate(
             vendor="eastmoney",
             region="cn",
             fetcher=lambda: map_direct(
                 _query_dxy_eastmoney(),
+                "global_index_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_sina_fx_daily("DINIW", start_date, end_date),
                 "global_index_daily",
                 start_date=start_date,
                 end_date=end_date,
@@ -210,9 +275,9 @@ def _query_dxy(start_date: str | None, end_date: str | None) -> tuple[pd.DataFra
         res = get_router().fetch("dxy", candidates)
     except ValueError as e:
         raise ValueError(
-            f"{e} (尝试源: index_global_hist_em, {_DXY_YAHOO_TICKER}, dx.f)。"
+            f"{e} (尝试源: index_global_hist_em, sina DINIW, {_DXY_YAHOO_TICKER}, dx.f)。"
             f"该源在当前网络不可达,请检查代理/网络后重试"
-            f"(需可达: push2his.eastmoney.com、query1.finance.yahoo.com 或 stooq.com)"
+            f"(需可达: push2his.eastmoney.com、vip.stock.finance.sina.com.cn、query1.finance.yahoo.com 或 stooq.com)"
         ) from (e.__cause__ or e)
     df = filter_by_date(res.df, start_date, end_date)
     df = df.dropna(subset=["close"])  # 与 fed_rate 一致:输出不残留 close 缺失行
@@ -285,10 +350,11 @@ def query_global_rates(
         raise ValueError(f"Unsupported global_rates kind: {kind}, use 'us_treasury', 'fed_rate', 'dxy' or 'vix'")
     check_kind_params(kind, ("tenure", tenure, "us_treasury"))
     source_label: str | None = None
+    warning: str | None = None
     if kind == "us_treasury":
         df = _query_us_treasury(tenure, start_date, end_date)
     elif kind == "fed_rate":
-        df = _query_fed_rate(start_date, end_date)
+        df, source_label, warning = _query_fed_rate(start_date, end_date)
     elif kind == "dxy":
         df, source_label = _query_dxy(start_date, end_date)
     else:
@@ -296,4 +362,4 @@ def query_global_rates(
 
     if df.empty:
         raise ValueError(f"No data returned for global_rates kind={kind}")
-    return format_csv_output(df, file_path, source_label=source_label)
+    return format_csv_output(df, file_path, source_label=source_label, warning=warning)

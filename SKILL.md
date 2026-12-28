@@ -10,7 +10,7 @@ compatibility: |
 
 # Local Datasource — Agent 操作手册
 
-本 skill 通过本地 MCP server 提供 17 个数据查询 tool。Agent 的核心职责是：
+本 skill 通过本地 MCP server 提供 18 个数据查询 tool。Agent 的核心职责是：
 **理解用户意图 → 选择合适工具 → 构造参数 → 解释返回结果**。
 数据的实际获取与 CSV 落盘由 MCP server 完成。项目介绍、架构、安装、配置、调用示例见 `README.md`。
 
@@ -48,6 +48,7 @@ compatibility: |
 | 商品现货（上金所贵金属/生意社大宗含基差） | `query_spot` | kind 分流；sge 品种必填；sy 起止必填且单次最长 1 年 |
 | 多份行情 CSV 对齐合并成宽表 | `align_series` | 纯本地不联网；outer/inner、前向填充、周月重采样 |
 | 交易规则参数（印花税/涨跌幅/保证金/T+1…按 as_of 生效区间） | `query_trading_rules` | 8 类市场；commodity_futures 返回引导；不传 as_of=现行值 |
+| A 股复权因子 / 历史指数成分股 / 证监会行业分类 | `query_cn_meta` | Baostock 隔离子进程；最新成分股支持回退中证官网 |
 
 ## 输入归一化总则（重要）
 

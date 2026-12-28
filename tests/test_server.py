@@ -24,12 +24,12 @@ def _prop(schema: dict, key: str) -> dict:
 
 def test_tools_count_and_names():
     tools = _tools_by_name()
-    assert len(tools) == 17
+    assert len(tools) == 18
     assert set(tools) == {
         "query_stock", "query_yfinance", "query_worldbank", "query_arxiv",
         "query_bond", "query_convertible_bond", "resolve_stock_code",
         "query_futures", "query_index", "query_etf", "query_options",
-        "query_us_options", "query_global_rates", "query_fx", "query_spot",
+        "query_us_options", "query_cn_meta", "query_global_rates", "query_fx", "query_spot",
         "align_series", "query_trading_rules",
     }
 
@@ -60,8 +60,11 @@ def test_query_spot_schema():
 def test_query_futures_schema():
     tools = _tools_by_name()
     schema = tools["query_futures"].input_schema
-    assert set(schema["properties"]["kind"]["enum"]) == {"hist", "contracts"}
+    assert set(schema["properties"]["kind"]["enum"]) == {"hist", "contracts", "positions"}
     assert set(schema["properties"]["period"]["enum"]) == {"daily", "min"}
+    assert "source" in schema["properties"]
+    assert "allow_partial" in schema["properties"]
+    assert "detail" in schema["properties"]
     assert set(schema["required"]) == {"symbol", "file_path"}
 
 
@@ -108,7 +111,22 @@ def test_resolve_stock_code_schema():
 def test_query_bond_schema_has_kind_enum():
     tools = _tools_by_name()
     schema = tools["query_bond"].input_schema
-    assert set(schema["properties"]["kind"]["enum"]) == {"yield_curve", "issue_info", "credit_daily"}
+    assert set(schema["properties"]["kind"]["enum"]) == {"yield_curve", "issue_info", "credit_daily", "repo"}
+
+
+def test_query_cn_meta_and_etf_kind_schema():
+    tools = _tools_by_name()
+    meta_schema = tools["query_cn_meta"].input_schema
+    assert set(meta_schema["properties"]["kind"]["enum"]) == {
+        "adjust_factor", "hs300_cons", "zz500_cons", "sz50_cons", "industry",
+    }
+    assert set(meta_schema["required"]) == {"kind", "file_path"}
+    etf_schema = tools["query_etf"].input_schema
+    assert set(etf_schema["properties"]["kind"]["enum"]) == {"hist", "nav", "scale", "premium"}
+    stock_schema = tools["query_stock"].input_schema
+    assert "source" in stock_schema["properties"]
+    assert "allow_partial" in stock_schema["properties"]
+    assert "include_adjust_factor" in stock_schema["properties"]
 
 
 def test_query_convertible_bond_schema_has_kind_enum():

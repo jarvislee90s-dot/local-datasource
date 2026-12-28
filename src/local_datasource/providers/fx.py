@@ -19,7 +19,9 @@ import akshare as ak
 import pandas as pd
 
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
 from local_datasource.providers.common import (
+    EmptySourceError,
     check_kind_params,
     fetch_yahoo_daily,
     filter_by_date,
@@ -28,7 +30,7 @@ from local_datasource.providers.common import (
 )
 from local_datasource.providers.router import SourceCandidate, get_router
 from local_datasource.providers.schema import map_direct, to_stooq_symbol
-from local_datasource.providers.sources import fetch_stooq_daily
+from local_datasource.providers.sources import fetch_sina_fx_daily, fetch_stooq_daily
 
 
 FxKind = Literal["mid", "bochina", "usdcnh", "cross"]
@@ -84,7 +86,7 @@ def _select_mid_currencies(currency: str | None) -> list[str]:
 def _query_mid(currency: str | None, start_date: str | None, end_date: str | None) -> pd.DataFrame:
     """央行中间价全表:输出 date + 币种小写列,值保持"100 外币"口径原样(不 dropna,
     早期年份多数币种本就无牌价)。"""
-    df = ak.fx_central_parity_safe()
+    df = call_ak(ak, "fx_central_parity_safe", "currency_boc_safe")
     if df is None or df.empty:
         raise ValueError("央行中间价(fx_central_parity_safe)返回空数据")
     require_columns(df, ["日期"], "央行中间价 fx_central_parity_safe")
@@ -114,7 +116,10 @@ def _query_bochina(symbol: str | None, start_date: str | None, end_date: str | N
             "kind=bochina 需提供 start_date 与 end_date(YYYY-MM-DD;"
             "akshare 缺省值是任取的示例区间,静默透传会拿到错数据)"
         )
-    df = ak.fx_boc_rate_sina(
+    df = call_ak(
+        ak,
+        "fx_boc_rate_sina",
+        "currency_boc_sina",
         symbol=symbol.strip(),
         start_date=to_compact_date(start_date, default_today=False),
         end_date=to_compact_date(end_date, default_today=False),
@@ -147,6 +152,22 @@ def _finalize_close_series(
     return df[["date", "close"]].sort_values("date").reset_index(drop=True)
 
 
+def _fetch_em_fx(pair_code: str, start_date: str | None, end_date: str | None) -> pd.DataFrame:
+    try:
+        raw = ak.fx_hist_em(symbol=pair_code)
+    except KeyError as exc:
+        raise EmptySourceError(f"eastmoney fx_hist_em 不支持币种对 {pair_code}") from exc
+    if raw is None or raw.empty:
+        raise EmptySourceError(f"eastmoney fx_hist_em({pair_code})返回空数据")
+    return map_direct(
+        raw,
+        "fx_daily",
+        rename={"日期": "date", "最新价": "close", "今开": "open", "最高": "high", "最低": "low"},
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
 def _fetch_fx_close_routed(
     dataset: str,
     ticker: str,
@@ -154,12 +175,28 @@ def _fetch_fx_close_routed(
     start_date: str | None,
     end_date: str | None,
 ) -> tuple[pd.DataFrame, str]:
+    pair_code = re.sub(r"=X$", "", ticker.upper())
     stooq_sym = to_stooq_symbol(ticker, "fx")
     candidates = [
         SourceCandidate(
             vendor="yahoo",
             region="overseas",
             fetcher=lambda: _query_yahoo_close(ticker, start_date, end_date),
+        ),
+        SourceCandidate(
+            vendor="sina",
+            region="cn",
+            fetcher=lambda: map_direct(
+                fetch_sina_fx_daily(pair_code, start_date, end_date),
+                "fx_daily",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+        ),
+        SourceCandidate(
+            vendor="eastmoney",
+            region="cn",
+            fetcher=lambda: _fetch_em_fx(pair_code, start_date, end_date),
         ),
         SourceCandidate(
             vendor="stooq",

@@ -18,6 +18,7 @@ import akshare as ak
 import pandas as pd
 
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
 from local_datasource.providers.common import check_kind_params, filter_by_date, require_columns
 
 
@@ -126,8 +127,18 @@ def _query_sy(symbols: list[str] | None, start_date: str | None, end_date: str |
             f"单次最多查询 1 年(365 天),请缩小范围后分次查询"
         )
     symbols = _normalize_sy_symbols(symbols)
-    df = ak.futures_spot_price_daily(
-        start_date=start_date, end_date=end_date, symbols=",".join(symbols)
+    df = call_ak(
+        ak,
+        "futures_spot_price_daily",
+        adapt_signature=True,
+        legacy_kwargs_fn=lambda kw: {
+            "start_day": kw["start_date"],
+            "end_day": kw["end_date"],
+            "vars_list": [s for s in str(kw["symbols"]).split(",") if s],
+        },
+        start_date=start_date,
+        end_date=end_date,
+        symbols=",".join(symbols),
     )
     if df is None or df.empty:
         raise ValueError(

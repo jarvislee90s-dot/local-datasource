@@ -279,3 +279,86 @@ def test_query_futures_contracts_im_integration():
         assert "Rows:" in summary
     finally:
         os.unlink(path)
+
+
+
+def test_futures_positions_cffex_summary_and_detail(monkeypatch, tmp_path):
+    from local_datasource.providers import futures
+
+    csv_text = "\n".join([
+        "交易日,合约,排名,成交量排名,,,持买单量排名,,,持卖单量排名,,",
+        ",,,会员简称,成交量,比上一交易日增减,会员简称,持买单量,比上一交易日增减,会员简称,持卖单量,比上一交易日增减",
+        "20261225,T2703,1,中信期货,1000,50,中信期货,5000,-100,中信期货,4000,20",
+        "20261225,T2703,2,国泰君安,500,-10,国泰君安,3000,200,国泰君安,2000,-50",
+    ])
+    raw = csv_text.encode("gbk")
+
+    class _Resp:
+        def __init__(self, status, content):
+            self.status_code = status
+            self.content = content
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(self.status_code)
+
+    def fake_get(url, headers=None, timeout=None):
+        if "202612/24" in url:
+            return _Resp(404, b"")
+        return _Resp(200, raw)
+
+    monkeypatch.setattr(futures.requests, "get", fake_get)
+
+    sum_path, summary = query_futures(
+        symbol="T", kind="positions", start_date="2026-12-24", end_date="2026-12-25",
+        file_path=str(tmp_path / "pos.csv"),
+    )
+    df = pd.read_csv(sum_path)
+    assert list(df.columns) == [
+        "date", "symbol", "variety", "vol_top20", "long_top20", "short_top20",
+        "net_long_top20", "long_chg", "short_chg", "net_chg",
+    ]
+    assert df.loc[0, "long_top20"] == 8000
+    assert df.loc[0, "short_top20"] == 6000
+    assert df.loc[0, "net_long_top20"] == 2000
+    assert df.loc[0, "net_chg"] == 130
+    assert "cffex" in summary
+
+    det_path, _ = query_futures(
+        symbol="T", kind="positions", trade_date="2026-12-25", detail=True,
+        file_path=str(tmp_path / "pos_det.csv"),
+    )
+    det_df = pd.read_csv(det_path)
+    assert len(det_df) == 2
+    assert "vol_member" in det_df.columns
+
+    with pytest.raises(ValueError, match="90"):
+        query_futures(
+            symbol="T", kind="positions", start_date="2026-01-01", end_date="2026-06-01",
+            file_path=str(tmp_path / "too_long.csv"),
+        )
+
+
+def test_futures_min_legacy_compat_and_allow_partial(monkeypatch, tmp_path):
+    from local_datasource.providers import futures
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    monkeypatch.delattr(futures.ak, "futures_zh_min_sina", raising=False)
+    monkeypatch.setattr(
+        futures.ak,
+        "futures_zh_minute_sina",
+        lambda symbol, period: pd.DataFrame({
+            "datetime": ["2026-12-24 09:30:00", "2026-12-25 15:00:00"],
+            "open": [100.0, 101.0], "high": [102.0, 103.0],
+            "low": [99.0, 100.0], "close": [101.0, 102.0], "volume": [10, 20],
+        }),
+        raising=False,
+    )
+    path, summary = query_futures(
+        symbol="IF2703", period="min", freq="5",
+        start_date="2026-12-20", end_date="2026-12-25",
+        allow_partial=True, file_path=str(tmp_path / "fmin.csv"),
+    )
+    assert "Warning:" in summary and "partial coverage" in summary
+    assert len(pd.read_csv(path)) == 2

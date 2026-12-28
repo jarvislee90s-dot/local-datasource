@@ -16,6 +16,7 @@ import pandas as pd
 import yfinance as yf
 
 from local_datasource.config import load_config
+from local_datasource.providers.ak_compat import call_ak
 
 
 class EmptySourceError(ValueError):
@@ -59,7 +60,7 @@ def _is_yf_rate_limit_error(err_str: str | None) -> bool:
     if not err_str:
         return False
     lower = err_str.lower()
-    return any(kw in lower for kw in _YF_RATE_LIMIT_KEYWORDS)
+    return any(kw in lower for kw in _YF_RATE_LIMIT_KEYWORDS) or "yfratelimiterror" in lower
 
 
 def download_yahoo_with_errors(ticker: str, **kwargs) -> tuple[pd.DataFrame | None, str | None]:
@@ -114,6 +115,21 @@ class CoverageError(ValueError):
     继承 ValueError,存量 ``except ValueError`` 行为不变。
     message 固定含覆盖区间(``YYYY-MM-DD``)与"补数"指引。
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_df: pd.DataFrame | None = None,
+        coverage_range: str | None = None,
+        warning: str | None = None,
+        soft_partial: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.partial_df = partial_df
+        self.coverage_range = coverage_range
+        self.warning = warning
+        self.soft_partial = soft_partial
 
 
 class SchemaDriftError(ValueError):
@@ -185,7 +201,7 @@ def require_minute_range(start_date: str | None, end_date: str | None) -> None:
         raise ValueError("period=min 需提供 start_date 与 end_date(分钟深度有限,用于覆盖校验)")
 
 
-# 上交所/深交所官方休市日历（2025-2026）
+# 上交所/深交所官方休市日历（2025-2027）
 _CN_MARKET_HOLIDAYS: frozenset[str] = frozenset({
     # 2025 年
     "2025-01-01",
@@ -206,6 +222,16 @@ _CN_MARKET_HOLIDAYS: frozenset[str] = frozenset({
     "2026-09-25",
     "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04",
     "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027 年（上交所/深交所公告）
+    "2027-01-01", "2027-01-02", "2027-01-03",
+    "2027-02-05", "2027-02-06", "2027-02-07", "2027-02-08", "2027-02-09",
+    "2027-02-10", "2027-02-11", "2027-02-12", "2027-02-13", "2027-02-14",
+    "2027-04-03", "2027-04-04", "2027-04-05",
+    "2027-05-01", "2027-05-02", "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01", "2027-10-02", "2027-10-03", "2027-10-04",
+    "2027-10-05", "2027-10-06", "2027-10-07",
 })
 
 
@@ -216,7 +242,14 @@ try:
 except Exception:  # pragma: no cover - Windows 无 tzdata 时回落 UTC+8
     _CN_TZ = timezone(timedelta(hours=8))
 
-_CN_VERIFIED_YEARS: frozenset[int] = frozenset({2025, 2026})
+_CN_VERIFIED_YEARS: frozenset[int] = frozenset({2025, 2026, 2027})
+
+
+def unverified_cn_years(start_date: str, end_date: str) -> list[int]:
+    """返回区间内未收录进官方休市日历的年份列表。"""
+    s_year = int(start_date[:4])
+    e_year = int(end_date[:4])
+    return [y for y in range(s_year, e_year + 1) if y not in _CN_VERIFIED_YEARS]
 
 
 def cn_now() -> datetime:
@@ -240,6 +273,17 @@ class CnDailyExpectedPlan:
     listing_date: str | None = None
     verified_trading_days: frozenset[str] = frozenset()
     excluded_full_day_halts: frozenset[str] = frozenset()
+    today_sh: str = ""
+    is_today_post_close: bool = False
+
+
+def _append_coverage_warning(df: pd.DataFrame, msg: str) -> None:
+    prev = df.attrs.get("coverage_warning")
+    if prev and str(prev).strip():
+        if msg not in str(prev):
+            df.attrs["coverage_warning"] = f"{prev}; {msg}"
+    else:
+        df.attrs["coverage_warning"] = msg
 
 
 def build_cn_daily_expected_plan(
@@ -255,7 +299,11 @@ def build_cn_daily_expected_plan(
     raw_now = (now_fn or cn_now)()
     now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
     today_sh = now_sh.strftime("%Y-%m-%d")
-    is_today_closed = now_sh.strftime("%H:%M:%S") >= "15:05:00"
+    now_hms = now_sh.strftime("%H:%M:%S")
+    is_today_closed = now_hms >= "15:05:00"
+    is_today_trading = (
+        is_cn_trading_day(now_sh) if now_sh.year in _CN_VERIFIED_YEARS else now_sh.weekday() < 5
+    )
     yesterday_sh = (now_sh - timedelta(days=1)).strftime("%Y-%m-%d")
 
     norm_listing = listing_date[:10] if listing_date else None
@@ -273,10 +321,15 @@ def build_cn_daily_expected_plan(
             listing_date=norm_listing,
             verified_trading_days=norm_verified,
             excluded_full_day_halts=excluded_halts,
+            today_sh=today_sh,
+            is_today_post_close=False,
         )
 
     effective_start = max(start_date[:10], norm_listing) if norm_listing else start_date[:10]
     closed_end = min(end_date[:10], today_sh if is_today_closed else yesterday_sh)
+    is_today_post_close = bool(
+        is_today_trading and is_today_closed and end_date[:10] >= today_sh
+    )
     if effective_start > closed_end:
         expected_days: tuple[str, ...] = ()
     else:
@@ -295,6 +348,8 @@ def build_cn_daily_expected_plan(
         listing_date=norm_listing,
         verified_trading_days=norm_verified,
         excluded_full_day_halts=excluded_halts,
+        today_sh=today_sh,
+        is_today_post_close=is_today_post_close,
     )
 
 
@@ -384,15 +439,60 @@ def guard_cn_daily_coverage(
     actual_days = set(out[date_col])
     missing = [d for d in plan.expected_days if d not in actual_days]
     if missing:
-        confirmed_missing = [d for d in missing if d in plan.verified_trading_days]
-        if confirmed_missing and len(confirmed_missing) == len(missing):
+        cov_range = (
+            f"{out[date_col].min()} ~ {out[date_col].max()}" if not out.empty else None
+        )
+        pending_today = [
+            d
+            for d in missing
+            if plan.is_today_post_close
+            and d == plan.today_sh
+            and d not in plan.verified_trading_days
+        ]
+        hard_missing = [d for d in missing if d not in pending_today]
+        if not hard_missing and pending_today and not out.empty:
+            msg = f"latest trading day ({plan.today_sh}) not yet published by upstream"
             raise CoverageError(
-                f"日线数据(源: {source})已确认应有交易但缺失 {len(missing)} 个已收盘交易日"
-                f"(首个缺失: {missing[0]}), 请从 Wind/终端导出 Excel 提供补数"
+                f"日线数据(源: {source})缺少今日({plan.today_sh})已收盘数据，"
+                f"上游可能尚未更新，请稍后重试或从 Wind/终端导出 Excel 提供补数",
+                partial_df=out,
+                coverage_range=cov_range,
+                warning=msg,
+                soft_partial=True,
+            )
+
+        confirmed_missing = [d for d in hard_missing if d in plan.verified_trading_days]
+        has_evidence = bool(
+            plan.listing_date or plan.excluded_full_day_halts or plan.verified_trading_days
+        )
+        if not confirmed_missing and not has_evidence and not out.empty:
+            warn_parts = []
+            if pending_today:
+                warn_parts.append(f"latest trading day ({plan.today_sh}) not yet published by upstream")
+            warn_parts.append(
+                f"unverified missing trading day(s) ({len(hard_missing)} days, first: {hard_missing[0]})"
+            )
+            raise CoverageError(
+                f"日线数据(源: {source})缺失 {len(hard_missing)} 个已收盘交易日且个券交易状态未核实"
+                f"(首个缺失: {hard_missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数",
+                partial_df=out,
+                coverage_range=cov_range,
+                warning="; ".join(warn_parts),
+                soft_partial=True,
+            )
+
+        if confirmed_missing and len(confirmed_missing) == len(hard_missing):
+            raise CoverageError(
+                f"日线数据(源: {source})已确认应有交易但缺失 {len(hard_missing)} 个已收盘交易日"
+                f"(首个缺失: {hard_missing[0]}), 请从 Wind/终端导出 Excel 提供补数",
+                partial_df=out if not out.empty else None,
+                coverage_range=cov_range,
             )
         raise CoverageError(
-            f"日线数据(源: {source})缺失 {len(missing)} 个已收盘交易日且个券交易状态未核实"
-            f"(首个缺失: {missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数"
+            f"日线数据(源: {source})缺失 {len(hard_missing)} 个已收盘交易日且个券交易状态未核实"
+            f"(首个缺失: {hard_missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数",
+            partial_df=out if not out.empty else None,
+            coverage_range=cov_range,
         )
     return out
 
@@ -422,9 +522,12 @@ def guard_minute_depth(
     if start_str < earliest_day:
         gap_days = pd.date_range(start_str, earliest_day, freq="D")[:-1]
         if any(d.weekday() < 5 for d in gap_days):
+            partial = filter_by_datetime(df, start_date, None, dt_col=dt_col)
             raise CoverageError(
                 f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
-                f"请求起点 {start_str} 早于实际覆盖, 请从 Wind/终端导出 Excel 提供补数"
+                f"请求起点 {start_str} 早于实际覆盖, 请从 Wind/终端导出 Excel 提供补数",
+                partial_df=partial if not partial.empty else df.copy(),
+                coverage_range=f"{earliest_day} ~ {latest_day}",
             )
 
 
@@ -470,15 +573,6 @@ def expected_cn_minute_slots(
     if start_str > effective_end:
         return []
 
-    start_year = int(start_str[:4])
-    end_year = int(effective_end[:4])
-    unverified = [y for y in range(start_year, end_year + 1) if y not in _CN_VERIFIED_YEARS]
-    if unverified:
-        raise CoverageError(
-            f"A 股休市日历未核实 {unverified} 年（仅核实 {sorted(_CN_VERIFIED_YEARS)}），"
-            f"无法校验 {start_str} 至 {effective_end} 分钟覆盖完整性，请从 Wind/终端导出 Excel 提供补数"
-        )
-
     susp_days = suspended_days or set()
     susp_slots = suspended_slots or set()
 
@@ -509,7 +603,8 @@ def expected_cn_minute_slots(
     expected: list[str] = []
     for d in pd.date_range(start_str, effective_end, freq="D"):
         d_str = d.strftime("%Y-%m-%d")
-        if not is_cn_trading_day(d) or d_str in susp_days:
+        is_trading = is_cn_trading_day(d) if d.year in _CN_VERIFIED_YEARS else d.weekday() < 5
+        if not is_trading or d_str in susp_days:
             continue
         is_today = d_str == today_sh
         for stamp_hms, end_hms in day_template:
@@ -557,6 +652,13 @@ def guard_cn_minute_slots(
         now_fn=now_fn,
         suspended_days=suspended_days,
         suspended_slots=suspended_slots,
+    )
+    raw_now = now_fn() if now_fn is not None else cn_now()
+    now_sh = raw_now.replace(tzinfo=_CN_TZ) if raw_now.tzinfo is None else raw_now.astimezone(_CN_TZ)
+    eff_end = min(end_date[:10], now_sh.strftime("%Y-%m-%d"))
+    unverified_yrs = unverified_cn_years(start_date[:10], eff_end) if start_date[:10] <= eff_end else []
+    unverified_warn = (
+        f"unverified holiday calendar for year(s) {unverified_yrs}" if unverified_yrs else None
     )
 
     out = df.copy()
@@ -624,10 +726,16 @@ def guard_cn_minute_slots(
         raise CoverageError(
             f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
             f"缺失 {len(missing)} 个交易时间槽(首个缺失: {missing[0]}), "
-            f"请从 Wind/终端导出 Excel 提供补数"
+            f"请从 Wind/终端导出 Excel 提供补数",
+            partial_df=out.sort_values(dt_col).reset_index(drop=True) if not out.empty else None,
+            coverage_range=f"{earliest_day} ~ {latest_day}",
+            warning=unverified_warn,
         )
 
-    return out.sort_values(dt_col).reset_index(drop=True)
+    result = out.sort_values(dt_col).reset_index(drop=True)
+    if unverified_warn:
+        _append_coverage_warning(result, unverified_warn)
+    return result
 
 
 def to_compact_date(date_str: str | None, default_today: bool = True) -> str:
@@ -652,7 +760,15 @@ def fetch_tencent_minute(
 
     返回经过校验与清洗的 DataFrame 含 ``datetime`` 列;为空时抛 ValueError。
     """
-    df = ak.stock_zh_a_hist_min_sina(symbol=symbol, period=freq, adjust="")
+    df = call_ak(
+        ak,
+        "stock_zh_a_hist_min_sina",
+        "stock_zh_a_minute",
+        serialize=True,
+        symbol=symbol,
+        period=freq,
+        adjust="",
+    )
     df = df.rename(columns={"day": "datetime"})
     df = guard_cn_minute_slots(
         df,
@@ -696,6 +812,11 @@ def fetch_yahoo_daily(
     try:
         df, err = download_yahoo_with_errors(ticker, **kwargs)
     except Exception as e:  # noqa: BLE001 - Yahoo 限流/断网时异常类型不定,统一报网络指引
+        err_msg = str(e)
+        if _is_yf_rate_limit_error(err_msg) or _is_yf_rate_limit_error(type(e).__name__):
+            raise UpstreamRateLimitError(
+                f"Yahoo Finance({ticker})限流/网络故障: {err_msg}。该源在当前网络不可达,请检查网络/代理后重试"
+            ) from e
         raise ValueError(
             f"Yahoo Finance({ticker})请求失败: {e}。该源在当前网络不可达,请检查网络/代理后重试"
         ) from e

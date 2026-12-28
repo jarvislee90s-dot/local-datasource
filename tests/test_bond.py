@@ -294,3 +294,119 @@ def test_cm_type_codes_cached_and_raises_on_failure(monkeypatch):
     with pytest.raises(ValueError, match="该源在当前网络不可达"):
         bond._cm_bond_type_codes()
     bond._cm_bond_type_codes.cache_clear()
+
+
+def test_yield_curve_auto_chunks_over_300_days_and_dedups(monkeypatch, tmp_path):
+    import pandas as pd
+    from local_datasource.providers import bond
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_yield(start_date, end_date):
+        calls.append((start_date, end_date))
+        return pd.DataFrame({
+            "曲线名称": ["中债国债收益率曲线", "中债国债收益率曲线"],
+            "日期": [start_date, end_date],
+            "10年": [2.5, 2.6],
+        })
+
+    monkeypatch.setattr(bond.ak, "bond_china_yield", fake_yield)
+    path, _ = bond.query_bond(
+        kind="yield_curve",
+        start_date="2024-01-01",
+        end_date="2025-12-31",
+        file_path=str(tmp_path / "yc.csv"),
+    )
+    assert len(calls) >= 3
+    df = pd.read_csv(path)
+    assert df["日期"].is_monotonic_increasing
+    assert df["日期"].duplicated().sum() == 0
+
+
+def test_bond_repo_frr_chunking_and_legacy_fallback(monkeypatch, tmp_path):
+    import pandas as pd
+    from local_datasource.providers import bond
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.delattr(bond.ak, "interest_rate_repo_hist_cm", raising=False)
+
+    def fake_repo_hist(start_date, end_date):
+        calls.append((start_date, end_date))
+        return pd.DataFrame({
+            "date": [start_date],
+            "FR001": [1.5],
+            "FR007": [1.8],
+            "FR014": [1.9],
+            "FDR001": [1.45],
+            "FDR007": [1.75],
+            "FDR014": [1.85],
+        })
+
+    monkeypatch.setattr(bond.ak, "repo_rate_hist", fake_repo_hist, raising=False)
+    path, _ = bond.query_bond(
+        kind="repo",
+        symbol="FRR",
+        start_date="2026-11-01",
+        end_date="2026-12-20",
+        file_path=str(tmp_path / "frr.csv"),
+    )
+    assert len(calls) == 2
+    df = pd.read_csv(path)
+    assert list(df.columns) == ["date", "FR001", "FR007", "FR014", "FDR001", "FDR007", "FDR014"]
+
+
+def test_bond_repo_dr_snapshot_and_history_warning(monkeypatch, tmp_path):
+    import pandas as pd
+    from local_datasource.providers import bond
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "data": {"lastDate": "2026-12-25"},
+                "records": [
+                    {"instrmntCd": "DR007", "openRepoRate": "1.31", "clsngRepoRate": "1.30", "wghtdAvgRepoRate": "1.29", "trdVol": "868.0"},
+                ],
+            }
+
+    monkeypatch.setattr(bond.requests, "get", lambda *a, **kw: _FakeResp())
+    snap_path, _ = bond.query_bond(kind="repo", symbol="DR007", file_path=str(tmp_path / "dr.csv"))
+    snap_df = pd.read_csv(snap_path)
+    assert snap_df.loc[0, "symbol"] == "DR007"
+    assert snap_df.loc[0, "weighted_avg"] == pytest.approx(1.29)
+
+    monkeypatch.setattr(
+        bond.ak,
+        "interest_rate_repo_hist_cm",
+        lambda start_date, end_date: pd.DataFrame({
+            "date": ["2026-12-25"], "FR001": [1.4], "FR007": [1.6], "FR014": [1.7],
+            "FDR001": [1.3], "FDR007": [1.5], "FDR014": [1.6],
+        }),
+    )
+    _, summary = bond.query_bond(
+        kind="repo", symbol="DR", start_date="2026-12-20", end_date="2026-12-25",
+        file_path=str(tmp_path / "dr_hist.csv"),
+    )
+    assert "Warning:" in summary and "FDR" in summary
+
+
+def test_bond_repo_exchange_gc001_and_cm_lock(monkeypatch, tmp_path):
+    import pandas as pd
+    from local_datasource.providers import bond
+
+    assert hasattr(bond, "_CM_LOCK")
+    monkeypatch.setattr(
+        bond.ak,
+        "bond_repo_hist_em",
+        lambda symbol: pd.DataFrame({
+            "日期": ["2026-12-24", "2026-12-25"],
+            "开盘": [1.8, 1.9], "收盘": [1.75, 1.85], "最高": [2.0, 2.1],
+            "最低": [1.6, 1.7], "成交量": [100, 200], "成交额": [1000, 2000],
+        }),
+    )
+    path, _ = bond.query_bond(kind="repo", symbol="GC001", file_path=str(tmp_path / "gc001.csv"))
+    df = pd.read_csv(path)
+    assert list(df.columns) == ["date", "open", "high", "low", "close", "volume", "amount"]
+    assert len(df) == 2

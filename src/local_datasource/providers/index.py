@@ -12,6 +12,7 @@ from typing import Literal
 import akshare as ak
 
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
 from local_datasource.providers.common import (
     fetch_tencent_minute,
     fetch_yahoo_daily,
@@ -94,11 +95,14 @@ def _query_index_min(
     start_date: str | None,
     end_date: str | None,
     file_path: str,
+    *,
+    source: str = "auto",
+    allow_partial: bool | None = None,
 ) -> tuple[str, str]:
     if series == "csindex":
         raise ValueError("中证系列官网源无分钟数据,仅支持日线;沪深指数(000/399 开头)支持分钟")
     require_minute_range(start_date, end_date)
-    guard_preflight_minute_span(freq, start_date, end_date)
+    guard_preflight_minute_span(freq, start_date, end_date, source=source)
     assert start_date is not None and end_date is not None
 
     digits = _index_digits(code)
@@ -126,7 +130,7 @@ def _query_index_min(
         )
 
     def _fetch_tx_min():
-        raw = fetch_tencent_http_min(code, freq=freq_str)
+        raw = fetch_tencent_http_min(code, freq=freq_str, start_date=start_date, end_date=end_date)
         if raw is not None and not raw.empty and "datetime" in raw.columns:
             raw = guard_cn_minute_slots(
                 raw, start_date, end_date, freq=freq,
@@ -156,8 +160,8 @@ def _query_index_min(
             fetcher=_fetch_tx_min,
         ),
     ]
-    res = get_router().fetch("index_min", candidates)
-    return format_csv_output(res.df, file_path, source_label=res.format_label())
+    res = get_router().fetch("index_min", candidates, allow_partial=allow_partial, source=source)
+    return format_csv_output(res.df, file_path, source_label=res.format_label(), warning=res.warning)
 
 
 def _query_index_sina_daily(
@@ -165,6 +169,9 @@ def _query_index_sina_daily(
     start_date: str | None,
     end_date: str | None,
     file_path: str,
+    *,
+    source: str = "auto",
+    allow_partial: bool | None = None,
 ) -> tuple[str, str]:
     digits = _index_digits(code)
     start_fmt = to_compact_date(start_date) if start_date else "19900101"
@@ -178,7 +185,7 @@ def _query_index_sina_daily(
             vendor="sina",
             region="cn",
             fetcher=lambda: map_direct(
-                ak.index_zh_daily_sina(symbol=code),
+                call_ak(ak, "index_zh_daily_sina", "stock_zh_index_daily", symbol=code),
                 "index_daily",
                 start_date=start_date,
                 end_date=end_date,
@@ -188,7 +195,10 @@ def _query_index_sina_daily(
             vendor="eastmoney",
             region="cn",
             fetcher=lambda: map_direct(
-                ak.index_zh_hist_em(
+                call_ak(
+                    ak,
+                    "index_zh_hist_em",
+                    "index_zh_a_hist",
                     symbol=digits,
                     period="daily",
                     start_date=start_fmt,
@@ -204,7 +214,10 @@ def _query_index_sina_daily(
             vendor="tencent",
             region="cn",
             fetcher=lambda: map_transform(
-                ak.index_zh_daily_tx(
+                call_ak(
+                    ak,
+                    "index_zh_daily_tx",
+                    "stock_zh_index_daily_tx",
                     symbol=code,
                     start_date=start_fmt,
                     end_date=end_fmt,
@@ -262,8 +275,8 @@ def _query_index_sina_daily(
             ),
         ),
     ]
-    res = get_router().fetch("index_daily", candidates)
-    return format_csv_output(res.df, file_path, source_label=res.format_label())
+    res = get_router().fetch("index_daily", candidates, allow_partial=allow_partial, source=source)
+    return format_csv_output(res.df, file_path, source_label=res.format_label(), warning=res.warning)
 
 
 def _query_index_csindex_daily(
@@ -271,6 +284,9 @@ def _query_index_csindex_daily(
     start_date: str | None,
     end_date: str | None,
     file_path: str,
+    *,
+    source: str = "auto",
+    allow_partial: bool | None = None,
 ) -> tuple[str, str]:
     start = to_compact_date(start_date) if start_date else "19900101"
     end = to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d")
@@ -279,13 +295,19 @@ def _query_index_csindex_daily(
         SourceCandidate(
             vendor="csindex",
             region="cn",
-            fetcher=lambda: ak.index_hist_csindex(symbol=code, start_date=start, end_date=end),
+            fetcher=lambda: call_ak(
+                ak, "index_hist_csindex", "stock_zh_index_hist_csindex",
+                symbol=code, start_date=start, end_date=end,
+            ),
         ),
         SourceCandidate(
             vendor="eastmoney",
             region="cn",
             fetcher=lambda: map_direct(
-                ak.index_zh_hist_em(
+                call_ak(
+                    ak,
+                    "index_zh_hist_em",
+                    "index_zh_a_hist",
                     symbol=code,
                     period="daily",
                     start_date=start,
@@ -298,8 +320,8 @@ def _query_index_csindex_daily(
             ),
         ),
     ]
-    res = get_router().fetch("index_csindex_daily", candidates)
-    return format_csv_output(res.df, file_path, source_label=res.format_label())
+    res = get_router().fetch("index_csindex_daily", candidates, allow_partial=allow_partial, source=source)
+    return format_csv_output(res.df, file_path, source_label=res.format_label(), warning=res.warning)
 
 
 def query_index(
@@ -309,6 +331,8 @@ def query_index(
     freq: str = "1",
     start_date: str | None = None,
     end_date: str | None = None,
+    source: str = "auto",
+    allow_partial: bool | None = None,
 ):
     """查询国内指数并输出 CSV。
 
@@ -317,12 +341,14 @@ def query_index(
         period: ``daily`` 默认 / ``min``(沪深指数,多源路由)
         freq: 分钟粒度 1/5/15/30/60,默认 1
         start_date/end_date: ``YYYY-MM-DD``(min 必填)
+        source: ``auto`` 默认 / 显式源名
+        allow_partial: 覆盖不足时降级返回最宽可用数据并标 Warning
     """
     code, series = _normalize_index_code(symbol)
     validate_period(period)
 
     if period == "min":
-        return _query_index_min(code, series, freq, start_date, end_date, file_path)
+        return _query_index_min(code, series, freq, start_date, end_date, file_path, source=source, allow_partial=allow_partial)
     if series == "sina":
-        return _query_index_sina_daily(code, start_date, end_date, file_path)
-    return _query_index_csindex_daily(code, start_date, end_date, file_path)
+        return _query_index_sina_daily(code, start_date, end_date, file_path, source=source, allow_partial=allow_partial)
+    return _query_index_csindex_daily(code, start_date, end_date, file_path, source=source, allow_partial=allow_partial)

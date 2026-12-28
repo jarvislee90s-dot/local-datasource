@@ -15,6 +15,7 @@ import yfinance as yf
 
 from local_datasource.config import load_config
 from local_datasource.formatters import format_csv_output
+from local_datasource.providers.ak_compat import call_ak
 from local_datasource.providers.common import (
     CoverageError,
     UpstreamRateLimitError,
@@ -85,7 +86,7 @@ def _period_to_dates(period: Period, end_date: datetime | None = None) -> tuple[
 
 def _query_akshare(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
     """通过 akshare 获取美股日线数据并按日期过滤。"""
-    df = ak.stock_us_hist_sina(symbol=ticker.upper())
+    df = call_ak(ak, "stock_us_hist_sina", "stock_us_daily", symbol=ticker.upper())
     if df is None or df.empty:
         raise EmptySourceError(f"No akshare data for {ticker}")
     df = df[(df["date"] >= start_date) & (df["date"] <= end_date)].copy()
@@ -247,6 +248,7 @@ def query_yfinance(
     use_yfinance: bool = False,
     interval: Interval = "1d",
     prepost: bool = False,
+    allow_partial: bool | None = None,
 ) -> tuple[str, str]:
     """查询美股/全球资产历史价格并输出 CSV。
 
@@ -258,6 +260,7 @@ def query_yfinance(
         use_yfinance: 是否使用 yfinance，默认 False（使用 akshare）
         interval: K 线粒度，默认 1d；分钟粒度（1m/5m/15m/30m/60m/1h）自动走 yfinance
         prepost: 是否包含盘前盘后时段（仅 yfinance），默认 False；True 时自动走 yfinance
+        allow_partial: 覆盖不足时是否收窄至 Yahoo 免费窗口并返回可用数据 + Warning
     """
     if interval not in _VALID_INTERVALS:
         raise ValueError(f"Unsupported interval: {interval}, use one of {list(_VALID_INTERVALS)}")
@@ -267,6 +270,14 @@ def query_yfinance(
         raise ValueError("start_date 与 end_date 需成对提供")
     if start_date and end_date and start_date > end_date:
         raise ValueError("start_date 不能晚于 end_date")
+
+    eff_partial = (
+        bool(allow_partial)
+        if allow_partial is not None
+        else bool(load_config().routing.allow_partial)
+    )
+    partial_warning: str | None = None
+    req_start, req_end = start_date, end_date
 
     if interval != "1d":
         if start_date and end_date:
@@ -278,27 +289,47 @@ def query_yfinance(
         window_start = (datetime.now() - timedelta(days=window)).strftime("%Y-%m-%d")
         period_days = _PERIOD_DAYS.get(period, 365) if not start_date else 0
         if eff_start < window_start or (not start_date and period_days > window):
-            raise CoverageError(
-                f"{interval} 分钟数据 Yahoo Finance 免费深度仅约 {window} 天"
-                f"（{window_start} 至今天），请求起点 {eff_start} 更早；"
-                f"请收窄起止日期、改用日线，或从 Wind/终端导出 Excel 提供补数"
+            if not eff_partial:
+                raise CoverageError(
+                    f"{interval} 分钟数据 Yahoo Finance 免费深度仅约 {window} 天"
+                    f"（{window_start} 至今天），请求起点 {eff_start} 更早；"
+                    f"请收窄起止日期、改用日线，或从 Wind/终端导出 Excel 提供补数"
+                )
+            req_start = window_start
+            req_end = eff_end
+            partial_warning = (
+                f"partial coverage ({window_start} ~ {eff_end}, source=yahoo): "
+                f"Yahoo Finance {interval} 免费深度仅约 {window} 天，请求起点 {eff_start} 早于免费窗口"
             )
+            eff_start = window_start
 
         guard_preflight_minute_span(interval, eff_start, eff_end)
 
     if interval != "1d" or prepost:
-        df = _query_yfinance(ticker, period, start_date, end_date, interval, prepost)
+        df = _query_yfinance(ticker, period, req_start, req_end, interval, prepost)
         if df.empty:
-            _raise_empty_yfinance(ticker, start_date, interval)
-        if interval != "1d" and start_date and "datetime" in df.columns:
+            _raise_empty_yfinance(ticker, req_start, interval)
+        if interval != "1d" and req_start and "datetime" in df.columns:
             window = _MINUTE_WINDOW_DAYS[interval]
             window_start = (datetime.now() - timedelta(days=window)).strftime("%Y-%m-%d")
             earliest = pd.to_datetime(df["datetime"]).min().strftime("%Y-%m-%d")
+            latest = pd.to_datetime(df["datetime"]).max().strftime("%Y-%m-%d")
             # 仅当请求起点同时早于免费窗口与数据实际最早时间戳时才报错：
             # 起点在窗口内但早于 earliest（周末/休市）属正常，不误报 CoverageError。
-            if start_date < window_start and start_date < earliest:
-                guard_minute_depth(df, start_date, dt_col="datetime", source="Yahoo Finance")
-        return format_csv_output(df, file_path, source_label="yahoo")
+            if req_start < window_start and req_start < earliest:
+                if eff_partial:
+                    partial_warning = (
+                        f"partial coverage ({earliest} ~ {latest}, source=yahoo): "
+                        f"请求起点 {req_start} 早于实际覆盖"
+                    )
+                else:
+                    guard_minute_depth(df, req_start, dt_col="datetime", source="Yahoo Finance")
+            elif partial_warning is not None:
+                partial_warning = (
+                    f"partial coverage ({earliest} ~ {latest}, source=yahoo): "
+                    f"Yahoo Finance {interval} 免费深度仅约 {window} 天，已截断至可用区间"
+                )
+        return format_csv_output(df, file_path, source_label="yahoo", warning=partial_warning)
 
     if start_date and end_date:
         s, e = start_date, end_date

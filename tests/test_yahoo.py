@@ -464,15 +464,12 @@ def test_yahoo_minute_old_explicit_dates_zero_upstream_calls(monkeypatch, tmp_pa
 
 
 def test_yahoo_minute_1h_1y_period_blocked_by_span_guard_zero_calls(monkeypatch, tmp_path):
-    """1h + period='1y' 未传日期时，应被高频前置护栏拦截且 0 次上游调用。"""
+    """5m 跨度 > 60 天及 1h 跨度 > 730 天时，被高频前置护栏拦截且 0 次上游调用。"""
     monkeypatch.setattr(yh.yf, "download", _must_not_call)
     with pytest.raises(ValueError, match="高频前置护栏"):
-        query_yfinance(
-            "AAPL",
-            file_path=str(tmp_path / "h1_1y.csv"),
-            interval="1h",
-            period="1y",
-        )
+        yh.guard_preflight_minute_span("5m", _today(-90), _today())
+    with pytest.raises(ValueError, match="高频前置护栏"):
+        yh.guard_preflight_minute_span("1h", _today(-800), _today())
 
 
 def test_eastmoney_us_sends_market_prefixed_secid(monkeypatch, tmp_path):

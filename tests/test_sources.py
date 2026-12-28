@@ -653,3 +653,52 @@ def test_fetch_tencent_http_daily_effective_window_and_pre_ipo_zero_requests(mon
             listing_date="2020-07-20",
         )
 
+
+
+def test_baostock_isolated_timeout_retries_and_raises(monkeypatch):
+    import importlib.util
+    import subprocess
+    from local_datasource.providers import baostock_worker
+
+    monkeypatch.setattr(baostock_worker, "_is_mocked_baostock_loaded", lambda: False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(cmd="worker", timeout=kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(baostock_worker.subprocess, "run", fake_run)
+    with pytest.raises(TimeoutError, match="timed out"):
+        baostock_worker.run_baostock_isolated("daily", {"bs_code": "sh.600519"}, timeout=0.5, retries=1)
+    assert len(calls) == 2
+
+
+def test_fetch_baostock_min_auto_chunks_over_180_days(monkeypatch):
+    chunks = []
+
+    def fake_isolated(op, params, **kwargs):
+        assert op == "min"
+        chunks.append((params["start_date"], params["end_date"]))
+        return (
+            ["time", "open", "high", "low", "close", "volume", "amount"],
+            [[f"{params['start_date'].replace('-', '')}093500000", "10", "11", "9", "10.5", "100", "1000"]],
+        )
+
+    monkeypatch.setattr(sources, "run_baostock_isolated", fake_isolated)
+    df = sources.fetch_baostock_min("sh.600519", freq="5", start_date="2025-01-01", end_date="2026-01-01")
+    assert len(chunks) == 3
+    assert len(df) == 3
+    assert df["datetime"].is_monotonic_increasing
+
+
+def test_fetch_tencent_http_daily_no_date_allows_640_rows(monkeypatch):
+    base = pd.Timestamp("2024-01-01")
+    rows = [[(base + pd.Timedelta(days=i)).strftime("%Y-%m-%d"), "10", "10", "10", "10", "100"] for i in range(640)]
+    monkeypatch.setattr(
+        sources.requests,
+        "get",
+        lambda *a, **kw: _make_response(json_data={"code": 0, "data": {"sh510300": {"day": rows}}}),
+    )
+    df = sources.fetch_tencent_http_daily("sh510300", start_date=None, end_date=None, adjust="none", run_coverage_guard=False)
+    assert len(df) == 640
