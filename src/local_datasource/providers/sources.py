@@ -235,7 +235,7 @@ def _estimate_tencent_min_count(freq: str, start_date: str | None, end_date: str
     if not start_date or not end_date:
         return default_count
     try:
-        freq_min = max(1, int(str(freq).lstrip("m")))
+        freq_min = max(1, int(str(freq).strip().lower().strip("m")))
         span_days = max(1, (pd.Timestamp(end_date[:10]) - pd.Timestamp(start_date[:10])).days + 1)
         bars_per_day = max(1, 240 // freq_min)
         est = int(span_days * 1.2 * bars_per_day) + bars_per_day
@@ -254,7 +254,7 @@ def fetch_tencent_http_min(
 ) -> pd.DataFrame:
     """从腾讯财经 HTTP 接口拉取分钟线数据。"""
     cols = ["datetime", "open", "close", "high", "low", "volume"]
-    freq_num = str(freq).lstrip("m")
+    freq_num = str(freq).strip().lower().strip("m")
     key = f"m{freq_num}"
     eff_count = int(count) if count is not None else _estimate_tencent_min_count(freq_num, start_date, end_date, 640)
     param = f"{symbol},{key},,{eff_count}"
@@ -530,7 +530,7 @@ def fetch_baostock_min(
     adjust: str = "none",
 ) -> pd.DataFrame:
     """隔离进程调用 Baostock 拉取 A 股分钟线；跨度 >180 天自动切片合并去重。"""
-    freq_str = str(freq).lstrip("m")
+    freq_str = str(freq).strip().lower().strip("m")
     if start_date and end_date:
         chunks = _chunk_date_range(start_date, end_date, _BAOSTOCK_MIN_CHUNK_DAYS)
     else:

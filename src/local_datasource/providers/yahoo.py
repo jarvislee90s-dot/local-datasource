@@ -295,6 +295,12 @@ def query_yfinance(
                     f"（{window_start} 至今天），请求起点 {eff_start} 更早；"
                     f"请收窄起止日期、改用日线，或从 Wind/终端导出 Excel 提供补数"
                 )
+            if window_start > eff_end:
+                raise CoverageError(
+                    f"{interval} 分钟数据 Yahoo Finance 免费深度仅约 {window} 天"
+                    f"（{window_start} 至今天），请求区间 {eff_start} ~ {eff_end} 与免费窗口无交集；"
+                    f"请改用日线或从 Wind/终端导出 Excel 提供补数"
+                )
             req_start = window_start
             req_end = eff_end
             partial_warning = (

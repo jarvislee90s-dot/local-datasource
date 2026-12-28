@@ -30,6 +30,14 @@ _CONS_INDEX_MAP: dict[str, tuple[Literal["hs300", "zz500", "sz50"], str]] = {
 _VALID_KINDS = ("adjust_factor", "hs300_cons", "zz500_cons", "sz50_cons", "industry")
 
 
+def _normalize_csindex_code(val: object) -> str:
+    raw = str(val).strip().zfill(6)
+    try:
+        return to_baostock_symbol(raw)
+    except ValueError:
+        return raw
+
+
 def _fetch_csindex_cons(index_code: str) -> pd.DataFrame:
     df = ak.index_stock_cons_csindex(symbol=index_code)
     if df is None or df.empty:
@@ -45,7 +53,7 @@ def _fetch_csindex_cons(index_code: str) -> pd.DataFrame:
             if date_col
             else ""
         ),
-        "code": df[code_col].astype(str).str.zfill(6),
+        "code": df[code_col].map(_normalize_csindex_code),
         "code_name": df[name_col].astype(str) if name_col else "",
     })
     return out.reset_index(drop=True)
@@ -87,6 +95,7 @@ def query_cn_meta(
                 vendor="baostock",
                 region="cn",
                 fetcher=lambda: fetch_baostock_constituents(bs_kind, date=date),
+                use_timeout=False,
             ),
         ]
         if not date:

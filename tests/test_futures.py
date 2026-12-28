@@ -362,3 +362,18 @@ def test_futures_min_legacy_compat_and_allow_partial(monkeypatch, tmp_path):
     )
     assert "Warning:" in summary and "partial coverage" in summary
     assert len(pd.read_csv(path)) == 2
+
+
+def test_futures_daily_validates_explicit_source_and_positions_paired_dates(tmp_path):
+    from local_datasource.providers.router import BusinessInputError
+
+    with pytest.raises(BusinessInputError, match="Unsupported source"):
+        query_futures(
+            symbol="IF2703", kind="hist", period="daily", source="nonexistent",
+            file_path=str(tmp_path / "bad_src.csv"),
+        )
+    with pytest.raises(ValueError, match="成对"):
+        query_futures(
+            symbol="T", kind="positions", start_date="2026-12-20",
+            file_path=str(tmp_path / "half.csv"),
+        )

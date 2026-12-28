@@ -566,3 +566,16 @@ def test_query_yfinance_daily_swallowed_rate_limit_triggers_yahoo_cooldown(monke
     assert get_router().is_in_cooldown("yahoo") is True
 
 
+def test_yahoo_minute_allow_partial_no_overlap_raises_coverage_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(yh.yf, "download", _must_not_call)
+    with pytest.raises(CoverageError, match="无交集"):
+        query_yfinance(
+            "AAPL",
+            file_path=str(tmp_path / "no_overlap.csv"),
+            interval="5m",
+            start_date="2020-01-01",
+            end_date="2020-06-01",
+            allow_partial=True,
+        )
+
+

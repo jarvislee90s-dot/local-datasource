@@ -450,47 +450,37 @@ def guard_cn_daily_coverage(
             and d not in plan.verified_trading_days
         ]
         hard_missing = [d for d in missing if d not in pending_today]
-        if not hard_missing and pending_today and not out.empty:
-            msg = f"latest trading day ({plan.today_sh}) not yet published by upstream"
+        if not hard_missing and pending_today:
+            if not out.empty:
+                msg = f"latest trading day ({plan.today_sh}) not yet published by upstream"
+                raise CoverageError(
+                    f"日线数据(源: {source})缺少今日({plan.today_sh})已收盘数据，"
+                    f"上游可能尚未更新，请稍后重试或从 Wind/终端导出 Excel 提供补数",
+                    partial_df=out,
+                    coverage_range=cov_range,
+                    warning=msg,
+                    soft_partial=True,
+                )
             raise CoverageError(
                 f"日线数据(源: {source})缺少今日({plan.today_sh})已收盘数据，"
                 f"上游可能尚未更新，请稍后重试或从 Wind/终端导出 Excel 提供补数",
-                partial_df=out,
-                coverage_range=cov_range,
-                warning=msg,
-                soft_partial=True,
+                partial_df=None,
+                coverage_range=None,
+                soft_partial=False,
             )
 
         confirmed_missing = [d for d in hard_missing if d in plan.verified_trading_days]
-        has_evidence = bool(
-            plan.listing_date or plan.excluded_full_day_halts or plan.verified_trading_days
-        )
-        if not confirmed_missing and not has_evidence and not out.empty:
-            warn_parts = []
-            if pending_today:
-                warn_parts.append(f"latest trading day ({plan.today_sh}) not yet published by upstream")
-            warn_parts.append(
-                f"unverified missing trading day(s) ({len(hard_missing)} days, first: {hard_missing[0]})"
-            )
-            raise CoverageError(
-                f"日线数据(源: {source})缺失 {len(hard_missing)} 个已收盘交易日且个券交易状态未核实"
-                f"(首个缺失: {hard_missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数",
-                partial_df=out,
-                coverage_range=cov_range,
-                warning="; ".join(warn_parts),
-                soft_partial=True,
-            )
-
+        first_missing = hard_missing[0] if hard_missing else missing[0]
         if confirmed_missing and len(confirmed_missing) == len(hard_missing):
             raise CoverageError(
                 f"日线数据(源: {source})已确认应有交易但缺失 {len(hard_missing)} 个已收盘交易日"
-                f"(首个缺失: {hard_missing[0]}), 请从 Wind/终端导出 Excel 提供补数",
+                f"(首个缺失: {first_missing}), 请从 Wind/终端导出 Excel 提供补数",
                 partial_df=out if not out.empty else None,
                 coverage_range=cov_range,
             )
         raise CoverageError(
             f"日线数据(源: {source})缺失 {len(hard_missing)} 个已收盘交易日且个券交易状态未核实"
-            f"(首个缺失: {hard_missing[0]}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数",
+            f"(首个缺失: {first_missing}), 请补充可信证券状态元数据或从 Wind/终端导出 Excel 提供补数",
             partial_df=out if not out.empty else None,
             coverage_range=cov_range,
         )
@@ -711,8 +701,11 @@ def guard_cn_minute_slots(
         conflict_slots = sorted(out.loc[dup_mask, dt_col].unique().tolist())
         raise SchemaDriftError(f"{source} 分钟数据存在同时间槽价格冲突({conflict_slots[:3]})")
 
+    verified_expected = [s for s in expected if int(s[:4]) in _CN_VERIFIED_YEARS]
     actual = set(out[dt_col])
-    missing = [s for s in expected if s not in actual]
+    missing = [s for s in verified_expected if s not in actual]
+    if out.empty and not verified_expected:
+        return out.iloc[0:0]
     if missing:
         if not out.empty:
             earliest_day = out[dt_col].min()[:10]

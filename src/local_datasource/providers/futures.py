@@ -94,20 +94,32 @@ def _exchange_of_variety(variety: str) -> str:
     raise ValueError(f"未识别品种: {variety}。已支持品种见 provider 映射表,可在 issue 中补充")
 
 
-def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -> tuple[pd.DataFrame, str]:
+def _query_hist_daily(
+    code: str,
+    start_date: str | None,
+    end_date: str | None,
+    *,
+    source: str = "auto",
+    allow_partial: bool | None = None,
+) -> tuple[pd.DataFrame, str, str | None]:
     """日线:``IM0`` 走主连接口(全历史,自品种上市日或 2005-01-04 取较早),
     其余走新浪单合约接口;两条路径输出同一组 8 列 date..settle(列名归一契约)。"""
     if re.fullmatch(r"[A-Z]{1,2}0", code):
-        df = ak.futures_main_sina(
-            symbol=code,
-            start_date=to_compact_date(start_date) if start_date else "19900101",
-            end_date=to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d"),
-        )
-        if df.empty:
-            raise ValueError(f"No daily data for futures {code}")
-        require_columns(df, list(_MAIN_DAILY_COLUMNS), "新浪 futures_main_sina")
-        df = df.rename(columns=_MAIN_DAILY_COLUMNS)[list(_MAIN_DAILY_COLUMNS.values())]
-        return filter_by_date(df, start_date, end_date, date_col="date"), "sina"
+        def _fetch_main() -> pd.DataFrame:
+            df = ak.futures_main_sina(
+                symbol=code,
+                start_date=to_compact_date(start_date) if start_date else "19900101",
+                end_date=to_compact_date(end_date) if end_date else datetime.now().strftime("%Y%m%d"),
+            )
+            if df.empty:
+                raise ValueError(f"No daily data for futures {code}")
+            require_columns(df, list(_MAIN_DAILY_COLUMNS), "新浪 futures_main_sina")
+            df = df.rename(columns=_MAIN_DAILY_COLUMNS)[list(_MAIN_DAILY_COLUMNS.values())]
+            return filter_by_date(df, start_date, end_date, date_col="date")
+
+        candidates = [SourceCandidate(vendor="sina", region="cn", fetcher=_fetch_main)]
+        res = get_router().fetch("futures_daily", candidates, allow_partial=allow_partial, source=source)
+        return res.df, res.format_label(), res.warning
 
     candidates = [
         SourceCandidate(
@@ -121,8 +133,8 @@ def _query_hist_daily(code: str, start_date: str | None, end_date: str | None) -
             ),
         ),
     ]
-    res = get_router().fetch("futures_daily", candidates)
-    return res.df, res.format_label()
+    res = get_router().fetch("futures_daily", candidates, allow_partial=allow_partial, source=source)
+    return res.df, res.format_label(), res.warning
 
 
 def _query_hist_minute(
@@ -205,6 +217,8 @@ def _query_cffex_positions(
             f"kind=positions 仅支持中金所品种 {sorted(_CFFEX_POS_VARIETIES)}, got: {variety}"
         )
 
+    if bool(start_date) != bool(end_date):
+        raise ValueError("start_date 与 end_date 需成对提供")
     if start_date and end_date:
         s_dt = pd.Timestamp(start_date[:10])
         e_dt = pd.Timestamp(end_date[:10])
@@ -324,7 +338,9 @@ def query_futures(
                 code, freq, start_date, end_date, source=source, allow_partial=allow_partial
             )
         else:
-            df, source_label = _query_hist_daily(code, start_date, end_date)
+            df, source_label, warning = _query_hist_daily(
+                code, start_date, end_date, source=source, allow_partial=allow_partial
+            )
     else:
         raise ValueError(f"Unsupported futures kind: {kind}, use 'hist', 'contracts' or 'positions'")
 

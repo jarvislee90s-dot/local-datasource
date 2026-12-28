@@ -64,7 +64,7 @@ def _exec_baostock_in_process(op: str, params: dict[str, Any]) -> tuple[list[str
                     adjustflag=_baostock_adjust_flag(params.get("adjust")),
                 )
             elif op == "min":
-                freq_str = str(params.get("freq") or "5").lstrip("m")
+                freq_str = str(params.get("freq") or "5").strip().lower().strip("m")
                 rs = bs.query_history_k_data_plus(
                     params["bs_code"],
                     "time,open,high,low,close,volume,amount",

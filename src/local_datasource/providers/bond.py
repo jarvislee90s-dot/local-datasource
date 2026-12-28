@@ -31,6 +31,7 @@ from local_datasource.providers.router import BusinessInputError
 BondKind = Literal["yield_curve", "issue_info", "credit_daily", "repo"]
 
 _YIELD_CURVE_CHUNK_DAYS = 300
+_YIELD_CURVE_RETRY_SLEEP = 1.0
 _REPO_FIXING_CHUNK_DAYS = 28
 _REPO_BLTN_MAX_DAYS = 60
 _CM_PR_BLTN_URL = "https://www.chinamoney.com.cn/ags/ms/cm-u-dlrp/PrDlyBltn"
@@ -46,7 +47,9 @@ _EXCHANGE_REPO_ALIASES = {
     "R-014": "131802",
     "R-028": "131803",
 }
-_FIXING_SERIES = ("FR001", "FR007", "FR014", "FDR001", "FDR007", "FDR014")
+_FR_SERIES = ("FR001", "FR007", "FR014")
+_FDR_SERIES = ("FDR001", "FDR007", "FDR014")
+_FIXING_SERIES = (*_FR_SERIES, *_FDR_SERIES)
 
 # --- 中国货币网直连(issue_info) ---
 # akshare 的 bond_info_cm 断裂根因(2026-09 实测):货币网改版后,列表接口
@@ -66,7 +69,8 @@ _FIXING_SERIES = ("FR001", "FR007", "FR014", "FDR001", "FDR007", "FDR014")
 # IPv4 绕限流。
 _CM_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36",
+    "Referer": "https://www.chinamoney.com.cn/",
 }
 _CM_DICT_URL = "https://www.chinamoney.com.cn/ags/ms/cm-u-bond-md/BondBaseInfoSearchCondition"
 _CM_LIST_URL = "https://www.chinamoney.com.cn/ags/ms/cm-u-bond-md/BondMarketInfoList2"
@@ -253,24 +257,39 @@ def _query_yield_curve(start_date: str, end_date: str) -> pd.DataFrame:
         raise ValueError(f"start_date({start_date}) 不能晚于 end_date({end_date})")
 
     frames: list[pd.DataFrame] = []
+    failed_chunks: list[str] = []
     cursor = start_dt
     last_exc: Exception | None = None
     while cursor <= end_dt:
         chunk_end = min(cursor + timedelta(days=_YIELD_CURVE_CHUNK_DAYS - 1), end_dt)
-        try:
-            part = ak.bond_china_yield(
-                start_date=cursor.strftime("%Y%m%d"),
-                end_date=chunk_end.strftime("%Y%m%d"),
-            )
-            if part is not None and not part.empty:
-                frames.append(part)
-        except Exception as exc:  # noqa: BLE001 - 单切片失败记录，全空再报
-            last_exc = exc
+        c_start = cursor.strftime("%Y-%m-%d")
+        c_end = chunk_end.strftime("%Y-%m-%d")
+        chunk_err: Exception | None = None
+        for attempt in range(2):
+            if attempt:
+                time.sleep(_YIELD_CURVE_RETRY_SLEEP)
+            try:
+                part = ak.bond_china_yield(
+                    start_date=cursor.strftime("%Y%m%d"),
+                    end_date=chunk_end.strftime("%Y%m%d"),
+                )
+                if part is not None and not part.empty:
+                    frames.append(part)
+                chunk_err = None
+                break
+            except Exception as exc:  # noqa: BLE001 - 单切片重试后仍失败必须显式报错，拒绝静默缺洞
+                chunk_err = exc
+        if chunk_err is not None:
+            last_exc = chunk_err
+            failed_chunks.append(f"{c_start}~{c_end}({chunk_err})")
         cursor = chunk_end + timedelta(days=1)
 
+    if failed_chunks:
+        raise ValueError(
+            f"yield_curve 分片请求失败，拒绝返回缺洞数据 ({'; '.join(failed_chunks)})"
+        ) from last_exc
+
     if not frames:
-        if last_exc is not None:
-            raise ValueError(f"yield_curve 请求失败 ({start_date} ~ {end_date}): {last_exc}") from last_exc
         raise ValueError(f"No yield curve data between {start_date} and {end_date}")
 
     df = pd.concat(frames, ignore_index=True)
@@ -374,7 +393,13 @@ def _fetch_repo_fixing_df(
     df = df.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
     if sym in _FIXING_SERIES and sym in df.columns:
         return df[["date", sym]].copy()
-    keep = ["date"] + [c for c in _FIXING_SERIES if c in df.columns]
+    if sym == "FR":
+        target_series = _FR_SERIES
+    elif sym == "FDR":
+        target_series = _FDR_SERIES
+    else:
+        target_series = _FIXING_SERIES
+    keep = ["date"] + [c for c in target_series if c in df.columns]
     if len(keep) == 1:
         return df
     return df[keep].copy()
@@ -403,6 +428,10 @@ def _query_repo(
     end_date: str | None,
 ) -> tuple[pd.DataFrame, str, str | None]:
     sym = (symbol or "FRR").strip().upper()
+    if bool(start_date) != bool(end_date):
+        raise ValueError("start_date 与 end_date 需成对提供")
+    if start_date and end_date and start_date[:10] > end_date[:10]:
+        raise ValueError(f"start_date({start_date}) 不能晚于 end_date({end_date})")
     timeout = float(load_config().routing.timeout_seconds)
     eff_timeout = timeout if timeout > 0 else 15.0
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.chinamoney.com.cn/"}
@@ -444,12 +473,21 @@ def _query_repo(
                 if d.weekday() >= 5:
                     continue
                 d_str = d.strftime("%Y-%m-%d")
-                resp = requests.post(
-                    _CM_PR_BLTN_URL,
-                    data={"lang": "cn", "indexType": "markVOList", "searchDate": d_str},
-                    headers=headers,
-                    timeout=eff_timeout,
-                )
+                payload = {"lang": "cn", "indexType": "markVOList", "searchDate": d_str}
+                resp = None
+                for attempt in range(2):
+                    if attempt:
+                        time.sleep(_CM_RATE_LIMIT_BACKOFF)
+                    resp = _cm_post(_CM_PR_BLTN_URL, payload)
+                    if resp.status_code == 421:
+                        continue
+                    break
+                assert resp is not None
+                if resp.status_code == 421:
+                    raise ValueError(
+                        "货币网窗口限流(HTTP 421,按 IP 限窗口内请求数,静默数分钟可恢复)。"
+                        "已自动退避重试一次仍限流，请稍候数分钟再试或缩小区间"
+                    )
                 resp.raise_for_status()
                 part = _parse_pr_bltn_payload(resp.json(), d_str)
                 if not part.empty:

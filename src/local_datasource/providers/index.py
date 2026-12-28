@@ -106,10 +106,13 @@ def _query_index_min(
     assert start_date is not None and end_date is not None
 
     digits = _index_digits(code)
-    freq_str = str(freq).lstrip("m")
+    freq_str = str(freq).strip().lower().strip("m")
 
     def _fetch_em_min():
-        raw = ak.index_zh_hist_min_em(
+        raw = call_ak(
+            ak,
+            "index_zh_hist_min_em",
+            "index_zh_a_hist_min_em",
             symbol=digits,
             period=freq_str,
             start_date=f"{start_date} 09:30:00",
@@ -273,6 +276,7 @@ def _query_index_sina_daily(
                 start_date=start_date,
                 end_date=end_date,
             ),
+            use_timeout=False,
         ),
     ]
     res = get_router().fetch("index_daily", candidates, allow_partial=allow_partial, source=source)

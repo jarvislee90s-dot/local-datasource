@@ -74,3 +74,50 @@ def test_call_ak_missing_both_raises_compat_error():
     assert isinstance(exc_info.value, AttributeError)
     assert "futures_zh_min_sina" in str(exc_info.value)
     assert "futures_zh_minute_sina" in str(exc_info.value)
+
+
+def test_index_min_falls_back_to_legacy_name(monkeypatch, tmp_path):
+    import pandas as pd
+    from local_datasource.providers import common, index
+    from local_datasource.providers.router import get_router
+
+    get_router().reset()
+    day = "2026-12-07"
+    slots = common.expected_cn_minute_slots(day, day, freq="5")
+    monkeypatch.delattr(index.ak, "index_zh_hist_min_em", raising=False)
+    monkeypatch.setattr(
+        index.ak,
+        "index_zh_a_hist_min_em",
+        lambda symbol, period, start_date, end_date: pd.DataFrame({
+            "时间": slots,
+            "开盘": [3000.0] * len(slots),
+            "收盘": [3010.0] * len(slots),
+            "最高": [3020.0] * len(slots),
+            "最低": [2990.0] * len(slots),
+            "成交量": [1000.0] * len(slots),
+        }),
+        raising=False,
+    )
+    path, summary = index.query_index(
+        symbol="000300", period="min", freq="5", start_date=day, end_date=day,
+        source="eastmoney", file_path=str(tmp_path / "idx_legacy.csv"),
+    )
+    assert len(pd.read_csv(path)) == len(slots)
+    assert "eastmoney" in summary
+
+
+def test_convertible_bond_min_legacy_preserves_period_5(monkeypatch):
+    import pandas as pd
+    from local_datasource.providers import convertible_bond as cb
+
+    seen: dict = {}
+
+    def legacy_cov_min(symbol, period="1", start_date="", end_date=""):
+        seen.update({"symbol": symbol, "period": period, "start_date": start_date, "end_date": end_date})
+        return pd.DataFrame({"时间": ["2026-12-07 09:35:00"], "收盘": [120.0]})
+
+    monkeypatch.delattr(cb.ak, "bond_cb_hist_min_em", raising=False)
+    monkeypatch.setattr(cb.ak, "bond_zh_hs_cov_min", legacy_cov_min, raising=False)
+    df = cb._query_history("128039", "2026-12-07", "2026-12-07", period="min")
+    assert len(df) == 1
+    assert seen["period"] == "5"

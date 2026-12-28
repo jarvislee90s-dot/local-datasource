@@ -315,7 +315,7 @@ def _query_stock_a_min(
     symbol = _normalize_a_code(ticker)
     digits = _a_digits(symbol)
     bs_sym = to_baostock_symbol(symbol)
-    freq_str = str(freq).lstrip("m")
+    freq_str = str(freq).strip().lower().strip("m")
 
     def _fetch_em_min() -> pd.DataFrame:
         raw = ak.stock_zh_a_hist_min_em(
@@ -394,6 +394,7 @@ def _query_stock_a_min(
             vendor="baostock",
             region="cn",
             fetcher=_fetch_bs_min,
+            use_timeout=False,
         ),
     ]
     res = get_router().fetch("stock_a_min", candidates, allow_partial=allow_partial, source=source)
@@ -507,6 +508,7 @@ def _query_stock_a_daily(
                 start_date=start_date,
                 end_date=end_date,
             ),
+            use_timeout=False,
         ),
     ]
     active = [c for c in candidates if c is not None]
@@ -535,6 +537,7 @@ def _query_stock_a_daily(
             region=cand.region,
             fetcher=_guarded,
             note=cand.note,
+            use_timeout=cand.use_timeout,
         )
 
     return [_wrap_cn_daily_guard(c) for c in active]
@@ -724,6 +727,8 @@ def query_stock(
     """
     validate_period(period)
     want_af = bool(include_adjust_factor or adjust_factor_file)
+    if want_af and market != "a":
+        raise ValueError("include_adjust_factor / adjust_factor_file 仅支持 A 股(market='a')")
     if period == "min":
         if market != "a":
             raise ValueError("period=min 仅支持 A 股(腾讯源),港股/美股请用 period=daily")

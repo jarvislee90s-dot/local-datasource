@@ -410,3 +410,91 @@ def test_bond_repo_exchange_gc001_and_cm_lock(monkeypatch, tmp_path):
     df = pd.read_csv(path)
     assert list(df.columns) == ["date", "open", "high", "low", "close", "volume", "amount"]
     assert len(df) == 2
+
+
+def test_yield_curve_middle_chunk_failure_raises_instead_of_silent_gap(monkeypatch, tmp_path):
+    import pandas as pd
+    from local_datasource.providers import bond
+
+    monkeypatch.setattr(bond, "_YIELD_CURVE_RETRY_SLEEP", 0.0)
+    calls: list[tuple[str, str]] = []
+
+    def fake_yield(start_date, end_date):
+        calls.append((start_date, end_date))
+        if start_date.startswith("2025"):
+            raise ConnectionError("middle chunk 502")
+        return pd.DataFrame({
+            "曲线名称": ["中债国债收益率曲线"],
+            "日期": [start_date],
+            "10年": [2.5],
+        })
+
+    monkeypatch.setattr(bond.ak, "bond_china_yield", fake_yield)
+    with pytest.raises(ValueError, match="拒绝返回缺洞数据"):
+        bond.query_bond(
+            kind="yield_curve",
+            start_date="2024-01-01",
+            end_date="2025-12-31",
+            file_path=str(tmp_path / "yc_gap.csv"),
+        )
+    # 失败切片应至少重试一次
+    assert len([c for c in calls if c[0].startswith("2025")]) >= 2
+
+
+def test_bond_repo_fdr_filters_columns_and_validates_dates(monkeypatch, tmp_path):
+    import pandas as pd
+    from local_datasource.providers import bond
+
+    monkeypatch.setattr(
+        bond.ak,
+        "interest_rate_repo_hist_cm",
+        lambda start_date, end_date: pd.DataFrame({
+            "date": ["2026-12-25"],
+            "FR001": [1.4], "FR007": [1.6], "FR014": [1.7],
+            "FDR001": [1.3], "FDR007": [1.5], "FDR014": [1.6],
+        }),
+    )
+    path, _ = bond.query_bond(
+        kind="repo", symbol="FDR", start_date="2026-12-20", end_date="2026-12-25",
+        file_path=str(tmp_path / "fdr.csv"),
+    )
+    assert list(pd.read_csv(path).columns) == ["date", "FDR001", "FDR007", "FDR014"]
+
+    with pytest.raises(ValueError, match="成对"):
+        bond.query_bond(
+            kind="repo", symbol="FRR", start_date="2026-12-20",
+            file_path=str(tmp_path / "half.csv"),
+        )
+    with pytest.raises(ValueError, match="不能晚于"):
+        bond.query_bond(
+            kind="repo", symbol="GC001", start_date="2026-12-25", end_date="2026-12-20",
+            file_path=str(tmp_path / "inv.csv"),
+        )
+
+
+def test_bond_repo_r_history_uses_cm_post_and_handles_421(monkeypatch, tmp_path):
+    from local_datasource.providers import bond
+
+    posts: list[str] = []
+    monkeypatch.setattr(bond, "_CM_RATE_LIMIT_BACKOFF", 0.0)
+
+    class _Resp421:
+        status_code = 421
+
+        def raise_for_status(self):
+            raise AssertionError("should not reach raise_for_status on 421")
+
+        def json(self):
+            return {}
+
+    def fake_cm_post(url, data):
+        posts.append(url)
+        return _Resp421()
+
+    monkeypatch.setattr(bond, "_cm_post", fake_cm_post)
+    with pytest.raises(ValueError, match="421"):
+        bond.query_bond(
+            kind="repo", symbol="R", start_date="2026-12-24", end_date="2026-12-25",
+            file_path=str(tmp_path / "r.csv"),
+        )
+    assert len(posts) == 2

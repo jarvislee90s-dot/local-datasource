@@ -390,3 +390,8 @@ def test_etf_nav_scale_and_premium(monkeypatch, tmp_path):
             symbol="510300", kind="scale", start_date="2026-01-01", end_date="2026-06-01",
             file_path=str(tmp_path / "sh_too_long.csv"),
         )
+    with pytest.raises(ValueError, match="不能晚于"):
+        query_etf(
+            symbol="510300", kind="nav", start_date="2026-12-25", end_date="2026-12-20",
+            file_path=str(tmp_path / "inv.csv"),
+        )

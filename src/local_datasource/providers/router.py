@@ -63,6 +63,7 @@ class SourceCandidate:
     region: Region
     fetcher: Callable[[], pd.DataFrame]
     note: str | None = None
+    use_timeout: bool | None = None
 
 
 @dataclass
@@ -372,7 +373,8 @@ class SourceRouter:
 
         for cand in to_try:
             try:
-                df = self._invoke(cand.vendor, cand.fetcher, use_timeout=use_timeout)
+                cand_use_timeout = use_timeout if cand.use_timeout is None else cand.use_timeout
+                df = self._invoke(cand.vendor, cand.fetcher, use_timeout=cand_use_timeout)
                 if df is None or df.empty:
                     raise EmptySourceError(f"{cand.vendor} 返回空数据")
             except Exception as exc:

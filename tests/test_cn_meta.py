@@ -58,7 +58,7 @@ def test_cn_meta_constituents_fallback_to_csindex_when_no_date(monkeypatch, tmp_
     path, summary = cn_meta.query_cn_meta(kind="hs300_cons", file_path=out)
     df = pd.read_csv(path, dtype={"code": str})
     assert list(df.columns) == ["update_date", "code", "code_name"]
-    assert len(df) == 2
+    assert df["code"].tolist() == ["sh.600519", "sz.000001"]
     assert "csindex (fallback)" in summary
 
 

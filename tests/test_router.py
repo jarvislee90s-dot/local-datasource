@@ -944,3 +944,18 @@ def test_router_explicit_source_override_and_invalid_rejected() -> None:
     assert called == ["bs"]
     with pytest.raises(BusinessInputError, match="Unsupported source"):
         router.fetch("stock_daily", cands, source="nonexistent")
+
+
+def test_router_candidate_use_timeout_false_bypasses_router_timeout() -> None:
+    router = SourceRouter(RoutingConfig(timeout_seconds=0.05, cooldown_steps=[180]))
+
+    def slightly_slow() -> pd.DataFrame:
+        time.sleep(0.12)
+        return _sample_df("bs")
+
+    res = router.fetch(
+        "stock_min",
+        [SourceCandidate(vendor="baostock", region="cn", fetcher=slightly_slow, use_timeout=False)],
+        use_timeout=True,
+    )
+    assert res.source == "baostock"

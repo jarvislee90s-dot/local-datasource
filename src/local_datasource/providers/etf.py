@@ -104,7 +104,7 @@ def _query_etf_min(
     assert start_date is not None and end_date is not None
 
     digits = _etf_digits(code)
-    freq_str = str(freq).lstrip("m")
+    freq_str = str(freq).strip().lower().strip("m")
 
     def _fetch_em_min() -> pd.DataFrame:
         raw = ak.fund_etf_hist_min_em(
@@ -317,6 +317,8 @@ def _query_etf_scale_df(code: str, digits: str, start_date: str | None, end_date
             if start_date
             else (pd.Timestamp(eff_end) - timedelta(days=30)).strftime("%Y-%m-%d")
         )
+        if eff_start > eff_end:
+            raise ValueError(f"start_date({eff_start}) 不能晚于 end_date({eff_end})")
         frames: list[pd.DataFrame] = []
         cursor = pd.Timestamp(eff_start)
         stop = pd.Timestamp(eff_end)
@@ -413,6 +415,8 @@ def query_etf(
     digits = _etf_digits(code)
     if kind not in ("hist", "nav", "scale", "premium"):
         raise ValueError(f"Unsupported etf kind: {kind}, use 'hist', 'nav', 'scale', or 'premium'")
+    if start_date and end_date and start_date[:10] > end_date[:10]:
+        raise ValueError(f"start_date({start_date}) 不能晚于 end_date({end_date})")
 
     if kind == "nav":
         df = _fetch_etf_nav_df(digits, start_date, end_date)

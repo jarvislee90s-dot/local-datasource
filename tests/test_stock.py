@@ -2239,8 +2239,8 @@ def test_p1_mcp_no_evidence_control_rejects_unverified_and_no_csv(monkeypatch, t
         ticker="688827", market="a", start_date="2026-11-09", end_date="2026-11-12",
         file_path=str(out_688827), adjust="qfq",
     )
-    assert "Warning:" in err_688827 and "unverified missing trading day" in err_688827
-    assert out_688827.exists()
+    assert "个券交易状态未核实" in err_688827
+    assert not out_688827.exists()
 
     # 000016 无证据时缺 08-24~08-27
     get_router().reset()
@@ -2258,8 +2258,8 @@ def test_p1_mcp_no_evidence_control_rejects_unverified_and_no_csv(monkeypatch, t
         ticker="000016", market="a", start_date="2026-08-21", end_date="2026-08-28",
         file_path=str(out_000016), adjust="qfq",
     )
-    assert "Warning:" in err_000016 and "unverified missing trading day" in err_000016
-    assert out_000016.exists()
+    assert "个券交易状态未核实" in err_000016
+    assert not out_000016.exists()
 
 
 def test_p1_mcp_600519_verified_confirmed_gap_switches_and_both_fail(monkeypatch, tmp_path):
@@ -2377,8 +2377,8 @@ def test_p1_mcp_000001_suspension_isolation_rejects(monkeypatch, tmp_path):
         ticker="000001", market="a", start_date="2026-08-21", end_date="2026-08-28",
         file_path=str(out_path), adjust="qfq",
     )
-    assert "Warning:" in err and "unverified missing trading day" in err
-    assert out_path.exists()
+    assert err.startswith("Error calling query_stock:")
+    assert not out_path.exists()
 
 
 def test_p1_mcp_registry_loaded_once_per_request_across_failovers(monkeypatch, tmp_path):
@@ -3013,3 +3013,58 @@ def test_query_stock_include_adjust_factor_writes_dual_csv(monkeypatch, tmp_path
     assert "Adjust factor CSV written to" in summary
     assert len(pd.read_csv(path)) == 1
     assert len(pd.read_csv(expected_af)) == 1
+
+
+def test_query_stock_unverified_missing_allows_partial_only_when_explicit(monkeypatch, tmp_path):
+    from local_datasource.providers import stock
+    from local_datasource.providers.router import get_router
+
+    empty_status = tmp_path / "empty_status.yaml"
+    empty_status.write_text("a: {}\n", encoding="utf-8")
+    monkeypatch.setenv("LOCAL_DATASOURCE_SECURITY_STATUS_FILE", str(empty_status))
+    get_router().reset()
+
+    def _fail(*args, **kwargs):
+        raise ConnectionError("429")
+
+    sina_df = pd.DataFrame({
+        "date": ["2026-11-10", "2026-11-11", "2026-11-12"],
+        "open": [50.0, 51.0, 52.0],
+        "high": [52.0, 53.0, 54.0],
+        "low": [49.0, 50.0, 51.0],
+        "close": [51.0, 52.0, 53.0],
+        "volume": [1000.0, 1100.0, 1200.0],
+    })
+    monkeypatch.setattr(stock, "fetch_tencent_http_daily", lambda *a, **kw: sina_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_sina", lambda **kw: sina_df.copy())
+    monkeypatch.setattr(stock.ak, "stock_zh_a_hist_em", _fail)
+    monkeypatch.setattr(stock, "fetch_yahoo_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_stooq_daily", _fail)
+    monkeypatch.setattr(stock, "fetch_baostock_daily", _fail)
+
+    out = tmp_path / "unverified_partial.csv"
+    path, summary = query_stock(
+        ticker="688827", market="a", start_date="2026-11-09", end_date="2026-11-12",
+        file_path=str(out), adjust="qfq", allow_partial=True,
+    )
+    assert "Warning:" in summary and "partial coverage" in summary
+    assert len(pd.read_csv(path)) == 3
+
+
+def test_query_stock_non_a_rejects_adjust_factor(tmp_path):
+    with pytest.raises(ValueError, match="仅支持 A 股"):
+        query_stock(
+            ticker="AAPL", market="us", start_date="2026-01-01", end_date="2026-01-05",
+            file_path=str(tmp_path / "aapl.csv"), include_adjust_factor=True,
+        )
+
+
+def test_stock_a_daily_baostock_candidate_disables_router_timeout():
+    from local_datasource.providers import stock
+
+    cands = stock._query_stock_a_daily(
+        "600519", "2026-01-05", "2026-01-09", "20260105", "20260109", "qfq"
+    )
+    bs_cands = [c for c in cands if c.vendor == "baostock"]
+    assert len(bs_cands) == 1
+    assert bs_cands[0].use_timeout is False
