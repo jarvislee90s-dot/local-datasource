@@ -149,6 +149,64 @@ def test_query_futures_min_guard_raises(monkeypatch, tmp_path):
                       period="min", start_date="2026-08-01", end_date="2026-08-27")
 
 
+def _query_sina_minute_csv(monkeypatch, output, raw_timestamps, *, allow_partial,
+                           end_date="2026-12-29"):
+    from local_datasource import server
+    from local_datasource.providers import futures
+
+    raw = pd.DataFrame({"datetime": raw_timestamps, "close": range(len(raw_timestamps))})
+    monkeypatch.setattr(futures.ak, "futures_zh_min_sina", lambda symbol, period: raw)
+    return server.query_futures(
+        symbol="IF2703", period="min", freq="5", start_date="2026-12-28",
+        end_date=end_date, allow_partial=allow_partial, file_path=str(output),
+    )
+
+
+@pytest.mark.parametrize(("end_date", "outside"), [
+    ("2026-12-29", "2026-12-30 09:30:00"),
+    ("2026-12-30", "2026-12-31 09:30:00"),  # 范围回执用实际最后一根，不用请求终点
+])
+def test_sina_minute_csv_partial_only_exports_the_overlap(monkeypatch, tmp_path, end_date, outside):
+    output = tmp_path / "partial.csv"
+    inside = "2026-12-29 15:00:00"
+    summary = _query_sina_minute_csv(monkeypatch, output, [outside, inside],
+                                     allow_partial=True, end_date=end_date)
+
+    assert pd.read_csv(output).to_dict("records") == [{"datetime": inside, "close": 1}]
+    assert "partial coverage (2026-12-29 ~ 2026-12-29, source=sina)" in summary
+    assert "请求起点 2026-12-28" in summary
+
+
+def test_sina_minute_csv_no_overlap_is_not_partial_success(monkeypatch, tmp_path):
+    output = tmp_path / "empty.csv"
+    summary = _query_sina_minute_csv(monkeypatch, output, ["2026-12-30 09:30:00"],
+                                     allow_partial=True)
+
+    assert summary.startswith("Error calling query_futures:")
+    assert "无交集" in summary
+    assert not output.exists()
+
+
+def test_sina_minute_csv_strict_rejects_leading_gap(monkeypatch, tmp_path):
+    output = tmp_path / "strict.csv"
+    summary = _query_sina_minute_csv(monkeypatch, output, ["2026-12-29 09:30:00"],
+                                     allow_partial=False)
+
+    assert summary.startswith("Error calling query_futures:")
+    assert "请求起点 2026-12-28" in summary and "补数" in summary
+    assert not output.exists()
+
+
+def test_sina_minute_csv_full_window_remains_inclusive(monkeypatch, tmp_path):
+    output = tmp_path / "full.csv"
+    timestamps = ["2026-12-25 15:00:00", "2026-12-28 09:30:00",
+                  "2026-12-29 15:00:00", "2026-12-30 09:30:00"]
+    summary = _query_sina_minute_csv(monkeypatch, output, timestamps, allow_partial=False)
+
+    assert "Rows: 2" in summary and "Warning:" not in summary
+    assert pd.read_csv(output)["datetime"].tolist() == timestamps[1:3]
+
+
 def test_query_futures_min_requires_dates(tmp_path):
     with pytest.raises(ValueError, match="period=min 需提供"):
         query_futures(symbol="IM2612", file_path=str(tmp_path / "m.csv"), period="min")

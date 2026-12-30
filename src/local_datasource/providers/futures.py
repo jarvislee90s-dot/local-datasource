@@ -151,7 +151,7 @@ def _query_hist_minute(
 
     def _fetch_sina() -> pd.DataFrame:
         df = call_ak(ak, "futures_zh_min_sina", "futures_zh_minute_sina", symbol=code, period=freq)
-        guard_minute_depth(df, start_date, source="新浪")
+        guard_minute_depth(df, start_date, source="新浪", end_date=end_date)
         filtered = filter_by_datetime(df, start_date, end_date)
         if filtered.empty:
             raise ValueError(f"No minute data for futures {code} between {start_date} and {end_date}")

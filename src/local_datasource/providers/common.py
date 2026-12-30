@@ -492,11 +492,14 @@ def guard_minute_depth(
     start_date: str,
     dt_col: str = "datetime",
     source: str = "腾讯",
+    *,
+    end_date: str | None = None,
 ) -> None:
     """分钟深度守卫（期货 / Yahoo 专用）: 校验返回数据最早时间戳是否覆盖请求起点。
 
     - 若 start_date 到 earliest_day 之间全部为周末（周六/周日），不误报 CoverageError。
     - 绝不把 A 股 09:30-11:30 / 13:00-15:00 时段规则套给期货夜盘或美股 Yahoo。
+    - 深度按上游原始起点判断；供路由器降级的部分结果只保留请求区间内的行。
     - 空表不在此报错,由上层统一抛 No data。
     """
     if df.empty:
@@ -512,12 +515,18 @@ def guard_minute_depth(
     if start_str < earliest_day:
         gap_days = pd.date_range(start_str, earliest_day, freq="D")[:-1]
         if any(d.weekday() < 5 for d in gap_days):
-            partial = filter_by_datetime(df, start_date, None, dt_col=dt_col)
+            partial = filter_by_datetime(df, start_date, end_date, dt_col=dt_col)
+            if partial.empty:
+                raise CoverageError(
+                    f"分钟请求区间 {start_str} 至 {end_date or latest_day} 与数据源实际覆盖 "
+                    f"{earliest_day} 至 {latest_day}(源: {source})无交集，请从 Wind/终端导出 Excel 提供补数"
+                )
+            usable_end = pd.to_datetime(partial[dt_col]).max().strftime("%Y-%m-%d")
             raise CoverageError(
                 f"分钟数据仅覆盖 {earliest_day} 至 {latest_day}(源: {source}), "
                 f"请求起点 {start_str} 早于实际覆盖, 请从 Wind/终端导出 Excel 提供补数",
-                partial_df=partial if not partial.empty else df.copy(),
-                coverage_range=f"{earliest_day} ~ {latest_day}",
+                partial_df=partial,
+                coverage_range=f"{earliest_day} ~ {usable_end}",
             )
 
 
